@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -70,7 +71,8 @@ class LiveTTSConnection:
         self._reader_task: Optional[asyncio.Task] = None
         self._send_lock = asyncio.Lock()
         self._speak_lock = asyncio.Lock()
-        self._handshake = asyncio.Event()
+        self._voice_ready = asyncio.Event()
+        self._session_updates = 0
         self._pending: Optional[asyncio.Future] = None
         self._response_id: Optional[str] = None
         self._cancelled_ids: set[str] = set()
@@ -88,17 +90,43 @@ class LiveTTSConnection:
             self._ws = await websockets.connect(url, extra_headers=realtime_headers(), **kwargs)
         await self._send(_build_tts_session_update())
         self._reader_task = asyncio.create_task(self._read_loop())
+        # Yandex Realtime при подключении присылает session.updated с голосом
+        # по умолчанию (denis), и только вторым — подтверждение нашего session.update.
+        # Ждём именно подтверждения нужного голоса, иначе первая фраза звучит
+        # мужским голосом, а последующие — выбранным.
         try:
-            await asyncio.wait_for(self._handshake.wait(), timeout=8.0)
+            await asyncio.wait_for(self._voice_ready.wait(), timeout=8.0)
         except asyncio.TimeoutError:
             await self.close()
-            raise RuntimeError("TTS-сессия не ответила на session.update")
+            raise RuntimeError("TTS-сессия не подтвердила голос из session.update")
 
     async def _send(self, payload: Dict[str, Any]) -> None:
         async with self._send_lock:
             if self._ws is None:
                 raise RuntimeError("TTS-соединение закрыто")
             await self._ws.send(json.dumps(payload, ensure_ascii=False))
+
+    def _check_voice_ready(self, msg: Dict[str, Any]) -> None:
+        """Подтвердить готовность, когда сервер применил наш голос из session.update."""
+        self._session_updates += 1
+        session = _as_dict(msg.get("session"))
+        output = _as_dict(_as_dict(session.get("audio")).get("output"))
+        voice = str(output.get("voice") or "").lower()
+        if voice == settings.ai_voice.lower():
+            self._voice_ready.set()
+            return
+        logger.debug(
+            "TTS session.update #%d: voice=%r (ждём %r)",
+            self._session_updates, voice or None, settings.ai_voice,
+        )
+        # Страховка: если сервер не эхоит голос в session.updated, но уже прислал
+        # повторное обновление после нашего session.update — не висим до таймаута.
+        if self._session_updates >= 2:
+            logger.warning(
+                "TTS не подтвердил голос %r в session.updated (voice=%r); продолжаем",
+                settings.ai_voice, voice or None,
+            )
+            self._voice_ready.set()
 
     async def _read_loop(self) -> None:
         ws = self._ws
@@ -119,8 +147,8 @@ class LiveTTSConnection:
                 response = _as_dict(msg.get("response"))
                 rid = msg.get("response_id") or response.get("id")
 
-                if mtype in ("session.created", "session.updated"):
-                    self._handshake.set()
+                if mtype == "session.updated":
+                    self._check_voice_ready(msg)
                 elif mtype == "response.created":
                     self._response_id = rid
                 elif mtype in ("response.output_audio.delta", "response.audio.delta"):
@@ -148,8 +176,7 @@ class LiveTTSConnection:
                 elif mtype == "error":
                     err = _as_dict(msg.get("error"))
                     logger.warning("TTS upstream error: %s", err.get("message"))
-                    if not self._handshake.is_set():
-                        self._handshake.set()
+                    self._voice_ready.set()
                     fut = self._pending
                     if fut is not None and not fut.done():
                         fut.set_result(False)
@@ -158,7 +185,7 @@ class LiveTTSConnection:
         except Exception as e:
             logger.warning("TTS read loop ended: %s", type(e).__name__)
         finally:
-            self._handshake.set()
+            self._voice_ready.set()
             fut = self._pending
             if fut is not None and not fut.done():
                 fut.set_result(False)
@@ -225,18 +252,23 @@ class LiveTTSConnection:
 
 
 async def _synthesize_phrase(phrase: str) -> str:
-    """Синтезировать одну фразу через TTS-соединение и вернуть PCM16 base64."""
-    chunks: list[str] = []
+    """Синтезировать одну фразу через TTS-соединение и вернуть PCM16 base64.
+
+    Чанки Yandex приходят как отдельные base64-строки с padding, поэтому их
+    нельзя просто склеивать строками: декодер остановится на первом «=».
+    Собираем сырые байты и кодируем один раз.
+    """
+    raw = bytearray()
 
     async def collect(delta: str):
-        chunks.append(delta)
+        raw.extend(base64.b64decode(delta))
 
     conn = LiveTTSConnection(on_delta=collect)
     try:
         await conn.speak(phrase, on_delta=collect)
     finally:
         await conn.close()
-    return "".join(chunks)
+    return base64.b64encode(bytes(raw)).decode("ascii")
 
 
 async def prewarm_fillers() -> None:

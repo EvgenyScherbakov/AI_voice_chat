@@ -222,6 +222,39 @@ def test_filler_bank_uses_same_voice(monkeypatch):
     assert tts_live.get_filler(0) is None
 
 
+def test_synthesize_phrase_joins_pcm_without_breaking_base64(monkeypatch):
+    import base64
+
+    chunks = [b"a" * 100, b"b" * 50, b"c" * 1]
+
+    class FakeConn:
+        def __init__(self, on_delta=None):
+            pass
+
+        async def speak(self, phrase, on_delta=None):
+            for c in chunks:
+                await on_delta(base64.b64encode(c).decode("ascii"))
+            return True
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(tts_live, "LiveTTSConnection", FakeConn)
+    out = asyncio.run(tts_live._synthesize_phrase("тест"))
+    # Строковая склейка base64 потеряла бы всё после первого «=»
+    assert base64.b64decode(out) == b"".join(chunks)
+
+
+def test_tts_waits_for_configured_voice(monkeypatch):
+    monkeypatch.setattr(tts_live.settings, "ai_voice", "sofia")
+    conn = tts_live.LiveTTSConnection()
+    # Голос по умолчанию (denis) не должен считаться готовностью
+    conn._check_voice_ready({"session": {"audio": {"output": {"voice": "denis"}}}})
+    assert not conn._voice_ready.is_set()
+    conn._check_voice_ready({"session": {"audio": {"output": {"voice": "sofia"}}}})
+    assert conn._voice_ready.is_set()
+
+
 def test_web_search_call_detection():
     assert _is_web_search_call("response.output_item.added", {
         "item": {"type": "function_call", "name": "web_search"}
