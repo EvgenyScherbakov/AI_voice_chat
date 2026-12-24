@@ -9,6 +9,7 @@ web_search в Realtime на платформе работает ненадёжн
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -16,6 +17,7 @@ from datetime import date
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from .ai_client import (
+    build_responses_input,
     get_chat_model,
     get_responses_model,
     get_responses_tools,
@@ -40,9 +42,11 @@ _BARE_DOMAIN_RE = re.compile(r"(?<![A-Za-z0-9/.-])(?:[a-z0-9-]+\.)+(?:ru|com|org
 _PUNCT_RE = re.compile(r"[.,;:!?…()\[\]«»\"'`]+")
 _SPACE_RE = re.compile(r"\s+")
 
-# Регулярка «свежести» для VOICE_SEARCH_MODE=smart
+# Регулярка «свежести» для VOICE_SEARCH_MODE=smart (актуальные данные, персоналии, состав)
 _FRESHNESS_RE = re.compile(
-    r"(сегодня|сейчас|последн|новост|актуальн|когда|дата|число|год|изменени)",
+    r"(сегодня|сейчас|последн|новост|актуальн|когда|дата|число|год|изменени"
+    r"|кто\s+(сейчас|является|возглавляет|главный|руководит)|председатель|руководитель"
+    r"|состав\s+цик|секретар[ья]|заместител|члены\s+цик|назначенный|избранный)",
     re.IGNORECASE,
 )
 _NEWS_RE = re.compile(
@@ -53,6 +57,13 @@ _DATE_QUESTION_RE = re.compile(
     r"(какая|какое|какой)\s+сегодня\s+(дата|число|год)|"
     r"какая\s+дата\s+сейчас|сколько\s+сегодня|какой\s+сейчас\s+год|"
     r"какой\s+сегодня\s+день",
+    re.IGNORECASE,
+)
+
+# Страховочный пост-фильтр «отправки на сайт» для голосовых ответов
+_DEFLECTION_RE = re.compile(
+    r"(подробнее|более подробн|больше информации).{0,40}(на\s+(официальном\s+)?сайте|вы\s+можете\s+найти)"
+    r"|уточняйте\s+на|обратитесь\s+на\s+сайт",
     re.IGNORECASE,
 )
 
@@ -115,6 +126,42 @@ def normalize_question(text: str) -> str:
     s = (text or "").lower().replace("ё", "е")
     s = _PUNCT_RE.sub(" ", s)
     return _SPACE_RE.sub(" ", s).strip()
+
+
+def history_fingerprint(history: List[Dict[str, str]]) -> str:
+    """Краткий fingerprint последней пары user/assistant для ключа кэша."""
+    if not history:
+        return ""
+    last_user = ""
+    last_assistant = ""
+    for m in reversed(history):
+        role = (m.get("role") or "").strip().lower()
+        content = (m.get("content") or "").strip()
+        if role == "assistant" and not last_assistant:
+            last_assistant = content
+        elif role == "user" and not last_user:
+            last_user = content
+        if last_user and last_assistant:
+            break
+    if not last_user and not last_assistant:
+        return ""
+    combined = f"{normalize_question(last_user)}|{normalize_question(last_assistant)[:200]}"
+    return hashlib.sha1(combined.encode("utf-8")).hexdigest()[:16]
+
+
+def cache_key(question: str, history: Optional[List[Dict[str, str]]] = None) -> str:
+    """Ключ кэша с учётом контекста."""
+    fp = history_fingerprint(history)
+    if fp:
+        return f"{normalize_question(question)}:{fp}"
+    return normalize_question(question)
+
+
+def is_deflection(text: str) -> bool:
+    """Чистая отправка пользователя на сайт (страховочный фильтр)."""
+    if not text:
+        return False
+    return _DEFLECTION_RE.search(text.strip()) is not None
 
 
 def _tool_choice_for(question: str) -> str:
@@ -208,8 +255,10 @@ def clear_cache() -> None:
     _cache.clear()
 
 
-async def stream_answer(question: str) -> AsyncGenerator[Dict[str, Any], None]:
-    """Потоковый голосовой ответ.
+async def stream_answer(
+    question: str, history: Optional[List[Dict[str, str]]] = None
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Потоковый голосовой ответ с учётом истории диалога.
 
     События:
       meta      — {searched, cache_hit, tool_choice}
@@ -232,7 +281,7 @@ async def stream_answer(question: str) -> AsyncGenerator[Dict[str, Any], None]:
         yield {"type": "done", "text": answer, "searched": False, "cache_hit": False}
         return
 
-    key = normalize_question(q)
+    key = cache_key(q, history)
     hit = _cache_get(key)
     if hit is not None:
         answer, sources = hit
@@ -250,14 +299,17 @@ async def stream_answer(question: str) -> AsyncGenerator[Dict[str, Any], None]:
     client = make_chat_client()
     instructions = load_voice_search_instructions()
     tool_choice = _tool_choice_for(q)
-    input_items = [{"role": "user", "content": q}]
+    input_items: List[Dict[str, str]] = build_responses_input(history or [])
+    input_items.append({"role": "user", "content": q})
 
     if not settings.search_enabled:
         # Fallback без веб-поиска.
         try:
+            messages: List[Dict[str, str]] = [{"role": "system", "content": instructions}]
+            messages.extend(input_items)
             resp = await client.chat.completions.create(
                 model=get_chat_model(),
-                messages=[{"role": "system", "content": instructions}, *input_items],
+                messages=messages,
                 temperature=0.3,
                 max_tokens=settings.voice_max_output_tokens,
                 timeout=UPSTREAM_TIMEOUT,
@@ -380,12 +432,14 @@ async def stream_answer(question: str) -> AsyncGenerator[Dict[str, Any], None]:
     yield {"type": "done", "text": full_text, "searched": searched, "cache_hit": False}
 
 
-async def search_and_answer(question: str) -> tuple[str, List[Dict[str, str]], bool]:
+async def search_and_answer(
+    question: str, history: Optional[List[Dict[str, str]]] = None
+) -> tuple[str, List[Dict[str, str]], bool]:
     """Совместимая обёртка: полный ответ, источники, флаг поиска."""
     text = ""
     sources: List[Dict[str, str]] = []
     searched = False
-    async for ev in stream_answer(question):
+    async for ev in stream_answer(question, history=history):
         if ev["type"] == "sentence":
             text = (text + " " + ev["text"]).strip()
         elif ev["type"] == "sources":

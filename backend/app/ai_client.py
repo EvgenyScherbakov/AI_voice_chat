@@ -202,14 +202,24 @@ def requires_web_search(history: List[Dict[str, str]]) -> bool:
     if not settings.search_enabled or not history:
         return False
     text = (history[-1].get("content") or "").lower()
+    is_followup = len(text) < 40 or text.startswith(("а ", "и ", "расскажи", "подробнее", "а когда", "а как", "а где", "а что", "а почему"))
+    # Для follow-up проверяем и предыдущую user-реплику — если там были маркеры свежести, поиск нужен.
+    prev_text = ""
+    if is_followup and len(history) >= 2:
+        for m in reversed(history[:-1]):
+            if m.get("role") == "user":
+                prev_text = (m.get("content") or "").lower()
+                break
     markers = (
         "последн", "актуаль", "сегодня", "сейчас", "текущ", "новост",
         "что измен", "изменил", "проходил", "проводил", "состоял",
         "будет проход", "предстоящ", "в 2026", "в 2027", "в 2028",
         "в этом году", "в прошлом году", "в следующем году", "дата",
-        "срок", "календар", "на данный момент",
+        "срок", "календар", "на данный момент", "кто ", "председател",
+        "руководител", "состав цик", "главный",
     )
-    return any(marker in text for marker in markers)
+    combined = text + " " + prev_text
+    return any(marker in combined for marker in markers)
 
 
 def get_voice_tools() -> List[Dict[str, object]]:

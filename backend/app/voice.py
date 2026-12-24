@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +29,7 @@ ClientConnection = Any  # websockets connection type (version-dependent)
 from .ai_client import load_voice_instructions, realtime_headers, realtime_ws_url
 from .auth import decode_token, COOKIE_NAME
 from .config import settings
-from .search_answer import stream_answer
+from .search_answer import is_deflection, stream_answer
 from .security import _host_from_url
 from .tts_live import LiveTTSConnection, ensure_filler
 
@@ -41,6 +42,14 @@ _active_voice: Dict[str, float] = {}
 _active_lock = asyncio.Lock()
 
 VAD_PREFIX_PADDING_MS = 300
+
+# Голосовые команды сброса контекста (транскрипт распознаёт STT-сессия)
+_RESET_CMD_RE = re.compile(
+    r"^\s*(новая\s+тема|начн[ёе]м\s+(сначала|с\s+начала)|сброс(ь)?\s+(контекст|всё|все)|"
+    r"очист(и|ить)\s+(контекст|историю)|забы(л|ть)\s+(вс[ёе]|контекст))\s*$",
+    re.IGNORECASE,
+)
+_CANNED_RESET_TEXT = "Хорошо, начнём новую тему."
 
 
 def _origin_ok(ws: WebSocket) -> bool:
@@ -104,6 +113,29 @@ def _is_web_search_call(event_type: str, payload: Dict[str, Any]) -> bool:
     if event_type == "response.function_call_arguments.delta" and name == "web_search":
         return True
     return False
+
+
+def _trim_voice_history(history: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Обрезать историю: последние N сообщений и ~chars символов."""
+    if not history:
+        return []
+    # оставить только user/assistant с непустым content
+    trimmed: List[Dict[str, str]] = []
+    for m in history:
+        role = (m.get("role") or "").strip().lower()
+        content = (m.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            trimmed.append({"role": role, "content": content})
+    # лимит по сообщениям
+    limit = max(1, settings.voice_history_messages)
+    trimmed = trimmed[-limit:]
+    # лимит по символам (отрезаем с головы)
+    total = sum(len(m["content"]) for m in trimmed)
+    chars_limit = max(200, settings.voice_history_chars)
+    while trimmed and total > chars_limit:
+        removed = trimmed.pop(0)
+        total -= len(removed["content"])
+    return trimmed
 
 
 def _build_session_update() -> Dict[str, Any]:
@@ -177,12 +209,14 @@ async def voice_ws(ws: WebSocket):
     filler_task: Optional[asyncio.Task] = None
     current_turn_task: Optional[asyncio.Task] = None
     current_turn_text = ""
+    current_turn_emitted = ""
     turn_generation = 0
     turn_counter = 0
     tts: Optional[LiveTTSConnection] = None
     debug_mode = "debug=1" in (ws.url.query or "")
     timings: Dict[str, float] = {}
     cancelled_ids: set[str] = set()
+    dialog_history: List[Dict[str, str]] = []
 
     def mark(key: str) -> None:
         timings[key] = time.monotonic()
@@ -238,7 +272,7 @@ async def voice_ws(ws: WebSocket):
 
     async def speak_worker(sentence_queue: "asyncio.Queue[str | None]", gen: int) -> None:
         """Последовательная озвучка предложений; конвейер работает параллельно генерации."""
-        nonlocal answer_started, tts
+        nonlocal answer_started, tts, current_turn_emitted
         if tts is None:
             tts = LiveTTSConnection()
         first_delta = True
@@ -249,7 +283,9 @@ async def voice_ws(ws: WebSocket):
                 return
             if gen != turn_generation:
                 return
-
+            if is_deflection(item):
+                logger.info("Deflection filtered: %r", item[:120])
+                continue
             async def on_delta(delta: str):
                 nonlocal first_delta, answer_started, timing_sent
                 if gen != turn_generation or stop_event.is_set():
@@ -268,6 +304,7 @@ async def voice_ws(ws: WebSocket):
             ok = await tts.speak(item, on_delta=on_delta)
             if not ok or gen != turn_generation:
                 return
+            current_turn_emitted = (current_turn_emitted + " " + item).strip()
 
     async def send_filler(idx: int, gen: int) -> None:
         nonlocal filler_task
@@ -281,9 +318,9 @@ async def voice_ws(ws: WebSocket):
         except Exception as e:
             logger.debug("Filler skipped: %s", type(e).__name__)
 
-    async def run_turn(transcript: str, gen: int) -> None:
+    async def run_turn(transcript: str, gen: int, history_snapshot: List[Dict[str, str]]) -> None:
         """Один голосовой оборот: потоковый ответ → конвейер TTS → источники."""
-        nonlocal tts, filler_task, answer_started
+        nonlocal tts, filler_task, answer_started, current_turn_emitted, dialog_history
         sentence_queue: "asyncio.Queue[str | None]" = asyncio.Queue()
         speaker_task = asyncio.create_task(speak_worker(sentence_queue, gen))
         sources: List[Dict[str, str]] = []
@@ -291,7 +328,7 @@ async def voice_ws(ws: WebSocket):
         first_sentence = False
         search_announced = False
         try:
-            async for ev in stream_answer(transcript):
+            async for ev in stream_answer(transcript, history=history_snapshot):
                 if gen != turn_generation or stop_event.is_set():
                     return
                 et = ev.get("type")
@@ -332,6 +369,12 @@ async def voice_ws(ws: WebSocket):
             await asyncio.wait_for(speaker_task, timeout=45.0)
             if gen != turn_generation or stop_event.is_set():
                 return
+            # Фиксируем пару в истории диалога
+            assistant_text = current_turn_emitted or done_text
+            if assistant_text:
+                dialog_history.append({"role": "user", "content": transcript})
+                dialog_history.append({"role": "assistant", "content": assistant_text})
+                dialog_history = _trim_voice_history(dialog_history)
             payload: Dict[str, Any] = {"type": "turn_done"}
             if debug_mode:
                 pl = timing_payload()
@@ -358,7 +401,7 @@ async def voice_ws(ws: WebSocket):
 
     async def fire_pending() -> None:
         """Склеить накопленные сегменты и запустить оборот."""
-        nonlocal fire_task, current_turn_task, current_turn_text, turn_counter
+        nonlocal fire_task, current_turn_task, current_turn_text, current_turn_emitted, turn_counter
         fire_task = None
         segments = [s.strip() for s in pending_segments if s.strip()]
         pending_segments.clear()
@@ -366,9 +409,11 @@ async def voice_ws(ws: WebSocket):
             return
         transcript = " ".join(segments)
         current_turn_text = transcript
+        current_turn_emitted = ""
+        history_snapshot = [dict(m) for m in dialog_history]
         gen = turn_generation
         turn_counter += 1
-        current_turn_task = asyncio.create_task(run_turn(transcript, gen))
+        current_turn_task = asyncio.create_task(run_turn(transcript, gen, history_snapshot))
         try:
             await current_turn_task
         except asyncio.CancelledError:
@@ -391,7 +436,7 @@ async def voice_ws(ws: WebSocket):
         fire_task = asyncio.create_task(_delayed())
 
     async def upstream_to_client(up: ClientConnection):
-        nonlocal turn_generation, answer_started, pending_segments, current_turn_text, timings
+        nonlocal turn_generation, answer_started, pending_segments, current_turn_text, timings, dialog_history
         try:
             async for raw in up:
                 if stop_event.is_set():
@@ -413,6 +458,7 @@ async def voice_ws(ws: WebSocket):
                     await _send_json(ws, {"type": "ready"})
                 elif mtype == "input_audio_buffer.speech_started":
                     # Barge-in: гасим поиск/филлер/озвучку.
+                    nonlocal dialog_history
                     turn_generation += 1
                     if fire_task is not None and not fire_task.done():
                         fire_task.cancel()
@@ -422,24 +468,38 @@ async def voice_ws(ws: WebSocket):
                         current_turn_task.cancel()
                     if tts is not None:
                         await tts.cancel()
-                    if not answer_started:
+                    if answer_started and current_turn_emitted:
+                        # Ответ уже звучал: фиксируем произнесённое и начинаем новый вопрос.
+                        dialog_history.append({"role": "user", "content": current_turn_text})
+                        dialog_history.append({"role": "assistant", "content": current_turn_emitted})
+                        dialog_history = _trim_voice_history(dialog_history)
+                        pending_segments.clear()
+                    elif not answer_started:
                         # Ответ ещё не звучал: поиск был спекулятивным, это продолжение фразы.
                         if current_turn_text:
                             pending_segments = [current_turn_text] + [s for s in pending_segments if s.strip()]
                     else:
-                        # Ответ уже звучал: новый вопрос.
+                        # Ответ уже звучал, но текста нет — очистить очередь.
                         pending_segments.clear()
                     answer_started = False
                     current_turn_text = ""
+                    current_turn_emitted = ""
                     timings.clear()
                     await _send_json(ws, {"type": "user_speech_started"})
                 elif mtype == "conversation.item.input_audio_transcription.completed":
                     transcript = (msg.get("transcript") or "").strip()
-                    if transcript:
-                        if "t0" not in timings:
-                            mark("t0")
-                        pending_segments.append(transcript)
-                        schedule_fire()
+                    if not transcript:
+                        continue
+                    if "t0" not in timings:
+                        mark("t0")
+                    # Голосовая команда сброса контекста
+                    if _RESET_CMD_RE.search(transcript):
+                        dialog_history = []
+                        await _send_json(ws, {"type": "context_reset"})
+                        await play_canned(_CANNED_RESET_TEXT)
+                        continue
+                    pending_segments.append(transcript)
+                    schedule_fire()
                 elif mtype == "response.created":
                     # Автоответ STT-сессии по VAD не допустим.
                     await cancel_stt_response(resp_id)
@@ -463,8 +523,25 @@ async def voice_ws(ws: WebSocket):
             except Exception:
                 pass
 
+    async def play_canned(text: str) -> None:
+        nonlocal tts
+        if not text:
+            return
+        try:
+            if tts is None:
+                tts = LiveTTSConnection()
+            async def on_delta(delta: str):
+                if stop_event.is_set():
+                    return
+                await _send_json(ws, {"type": "audio", "data": delta, "filler": False})
+            ok = await tts.speak(text, on_delta=on_delta)
+            if ok:
+                await _send_json(ws, {"type": "turn_done"})
+        except Exception as e:
+            logger.debug("Canned playback failed: %s", type(e).__name__)
+
     async def client_to_upstream(up: ClientConnection):
-        nonlocal muted
+        nonlocal muted, dialog_history
         try:
             while not stop_event.is_set():
                 raw = await ws.receive_text()
@@ -487,6 +564,18 @@ async def voice_ws(ws: WebSocket):
                     muted = bool(msg.get("value"))
                 elif mtype == "playback_started" and debug_mode:
                     mark("t4")
+                elif mtype == "context":
+                    seed = msg.get("messages") or []
+                    dialog_history = _trim_voice_history(seed)
+                elif mtype == "reset_context":
+                    dialog_history = []
+                    await _send_json(ws, {"type": "context_reset"})
+                    await play_canned(_CANNED_RESET_TEXT)
+                elif mtype == "text_question":
+                    text = (msg.get("text") or "").strip()
+                    if text:
+                        pending_segments.append(text)
+                        schedule_fire()
                 else:
                     continue
         except WebSocketDisconnect:

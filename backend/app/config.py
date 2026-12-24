@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     voice_prewarm: bool = False
     voice_max_output_tokens: int = 250
     fillers_enabled: bool = True
+    voice_history_messages: int = 10
+    voice_history_chars: int = 3000
 
     # Веб-поиск (единый whitelist для текста и голоса)
     search_enabled: bool = True

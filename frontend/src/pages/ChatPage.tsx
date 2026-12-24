@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import { ApiError, streamChat } from '../lib/api'
+import type { SourceItem } from '../types'
 import {
   dialogTitleFromText,
   loadActiveDialogId,
@@ -569,7 +570,28 @@ export function ChatPage({ user, onLogout }: Props) {
         </div>
       </div>
 
-      {voiceOpen && <VoiceOverlay onClose={() => setVoiceOpen(false)} />}
+      {voiceOpen && (
+        <VoiceOverlay
+          onClose={() => setVoiceOpen(false)}
+          initialMessages={activeDialog?.messages.map((m) => ({ role: m.role, content: m.content })) || []}
+          onTurnComplete={(userText, assistantText, sources) => {
+            if (!activeDialog) return
+            const dialogId = activeDialog.id
+            updateDialog(dialogId, (d) => {
+              const isFirst = d.messages.length === 0
+              const userMsg = makeMessage('user', userText)
+              const assistantMsg = makeMessage('assistant', assistantText)
+              assistantMsg._sources = sources
+              return {
+                ...d,
+                title: isFirst ? dialogTitleFromText(userText) : d.title,
+                updatedAt: Date.now(),
+                messages: [...d.messages, userMsg, assistantMsg],
+              }
+            })
+          }}
+        />
+      )}
 
       {toast && <div className="toast show" role="status" aria-live="polite">{toast}</div>}
     </section>

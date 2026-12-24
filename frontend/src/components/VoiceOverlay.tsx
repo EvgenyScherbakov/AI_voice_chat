@@ -1,14 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 
 type VoiceState = 'connecting' | 'listening' | 'thinking' | 'speaking' | 'error'
 
-interface Props {
-  onClose: () => void
+import type { SourceItem } from '../types'
+
+interface Message {
+  role: 'user' | 'assistant'
+  content: string
 }
 
-interface SourceItem {
-  url: string
-  title?: string
+interface Props {
+  onClose: () => void
+  initialMessages?: Message[]
+  onTurnComplete?: (userText: string, assistantText: string, sources: SourceItem[]) => void
+  onResetContext?: () => void
 }
 
 interface TranscriptEntry {
@@ -88,7 +93,7 @@ function formatTiming(ms: Record<string, number>): string {
   ].join(' · ')
 }
 
-export function VoiceOverlay({ onClose }: Props) {
+export function VoiceOverlay({ onClose, initialMessages = [], onTurnComplete, onResetContext }: Props) {
   const [state, setState] = useState<VoiceState>('connecting')
   const [statusText, setStatusText] = useState('Подключение…')
   // История голосового диалога живёт только здесь и не попадает в текстовый чат.
@@ -113,8 +118,12 @@ export function VoiceOverlay({ onClose }: Props) {
   const mountedRef = useRef(true)
   const entryIdRef = useRef(0)
   const newAssistantTurnRef = useRef(true)
+  const turnUserRef = useRef('')
+  const turnAssistantRef = useRef('')
+  const turnSourcesRef = useRef<SourceItem[]>([])
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const closedRef = useRef(false)
+  const [textInput, setTextInput] = useState('')
 
   const resetTranscript = () => {
     entryIdRef.current = 0
@@ -350,12 +359,18 @@ export function VoiceOverlay({ onClose }: Props) {
         switch (msg.type) {
           case 'ready':
             setVoiceState('listening', 'Слушаю вас')
+            // Передаём контекст текстового диалога при открытии голосового режима
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'context', messages: initialMessages }))
+            }
             break
           case 'user_speech_started':
             // Barge-in: прерываем филлер/ответ, но сохраняем предыдущие реплики диалога
             stopPlayback()
             playbackStartedSentRef.current = false
             newAssistantTurnRef.current = true
+            turnAssistantRef.current = ''
+            turnSourcesRef.current = []
             setTiming(null)
             setVoiceState('listening', 'Слушаю вас')
             break
@@ -364,6 +379,7 @@ export function VoiceOverlay({ onClose }: Props) {
             if (text) {
               const id = ++entryIdRef.current
               setEntries((prev) => [...prev, { id, role: 'user', text }])
+              turnUserRef.current = text
               newAssistantTurnRef.current = true
             }
             break
@@ -381,6 +397,7 @@ export function VoiceOverlay({ onClose }: Props) {
             // Каждый новый ответ ассистента — отдельная реплика, не продолжение предыдущей
             const forceNew = newAssistantTurnRef.current
             newAssistantTurnRef.current = false
+            turnAssistantRef.current += delta
             const id = ++entryIdRef.current
             setEntries((prev) => {
               const last = prev[prev.length - 1]
@@ -400,7 +417,8 @@ export function VoiceOverlay({ onClose }: Props) {
             }
             break
           case 'sources':
-            attachSources(msg.items || [])
+            turnSourcesRef.current = msg.items || []
+            attachSources(turnSourcesRef.current)
             break
           case 'timing':
             if (DEBUG && msg.ms) setTiming(msg.ms)
@@ -409,6 +427,12 @@ export function VoiceOverlay({ onClose }: Props) {
             if (msg.timing && DEBUG) setTiming(msg.timing)
             newAssistantTurnRef.current = true
             setVoiceState('listening', 'Слушаю вас')
+            if (onTurnComplete && turnUserRef.current && turnAssistantRef.current) {
+              onTurnComplete(turnUserRef.current, turnAssistantRef.current, turnSourcesRef.current)
+              turnUserRef.current = ''
+              turnAssistantRef.current = ''
+              turnSourcesRef.current = []
+            }
             break
           case 'error':
             setErrorText(msg.message || 'Ошибка голосового сервиса')
@@ -478,13 +502,36 @@ export function VoiceOverlay({ onClose }: Props) {
     if (el) el.scrollTop = el.scrollHeight
   }, [entries])
 
+  const sendWs = (obj: any) => {
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(obj))
+    }
+  }
+
+  const resetContext = () => {
+    turnUserRef.current = ''
+    turnAssistantRef.current = ''
+    turnSourcesRef.current = []
+    setEntries([])
+    sendWs({ type: 'reset_context' })
+    onResetContext?.()
+  }
+
+  const submitTextQuestion = (e?: React.FormEvent) => {
+    e?.preventDefault()
+    const text = textInput.trim()
+    if (!text) return
+    setTextInput('')
+    const id = ++entryIdRef.current
+    setEntries((prev) => [...prev, { id, role: 'user', text }])
+    sendWs({ type: 'text_question', text })
+  }
+
   const toggleMute = () => {
     const next = !muted
     setMuted(next)
-    const ws = wsRef.current
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'mute', value: next }))
-    }
+    sendWs({ type: 'mute', value: next })
   }
 
   const reconnect = () => {
@@ -578,7 +625,33 @@ export function VoiceOverlay({ onClose }: Props) {
             <path d="M3 14c6-5 12-5 18 0l-2.5 3-4-2v-3.2c-1.7-.5-3.3-.5-5 0V15l-4 2L3 14z" />
           </svg>
         </button>
+
+        <button
+          className="v-btn new-topic"
+          onClick={resetContext}
+          aria-label="Новая тема"
+          title="Новая тема"
+        >
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <path d="M4 4h16v16H4z" />
+            <path d="M12 8v8M8 12h8" />
+          </svg>
+        </button>
       </div>
+
+      <form className="v-text-form" onSubmit={submitTextQuestion}>
+        <input
+          type="text"
+          className="v-text-input"
+          placeholder="Напишите вопрос, если не хотите говорить"
+          value={textInput}
+          onChange={(e) => setTextInput(e.target.value)}
+          disabled={state === 'connecting' || state === 'error'}
+        />
+        <button className="v-text-send" type="submit" aria-label="Отправить" disabled={!textInput.trim() || state === 'connecting' || state === 'error'}>
+          →
+        </button>
+      </form>
 
       <p className="v-hint">
         Чтобы ассистент слышал вас — говорите после сигнала. Для лучшей работы используйте наушники.
