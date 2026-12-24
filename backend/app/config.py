@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     voice_sample_rate: int = 16000
 
     # Голосовой конвейер (латентность)
-    vad_silence_ms: int = 700
+    vad_silence_ms: int = 500
     vad_threshold: float = 0.6
     vad_grace_ms: int = 0
     voice_search_mode: str = "smart"  # smart | auto | always
