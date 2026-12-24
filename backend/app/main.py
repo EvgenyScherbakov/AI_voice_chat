@@ -1,6 +1,7 @@
 """FastAPI app: API routers + SPA static serving."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,9 @@ from fastapi.staticfiles import StaticFiles
 from .auth import load_users, router as auth_router
 from .chat import router as chat_router
 from .config import settings
+from .search_answer import prewarm_cache
 from .security import SecurityHeadersMiddleware
+from .tts_live import prewarm_fillers
 from .voice import router as voice_router
 
 logging.basicConfig(
@@ -55,7 +58,22 @@ async def lifespan(app: FastAPI):
         logger.warning("AI_API_KEY is not set. Chat/voice will return configuration error.")
     if not settings.ai_folder_id:
         logger.warning("AI_FOLDER_ID is not set. Chat/voice will return configuration error.")
-    yield
+    bg_tasks = []
+    if settings.ai_api_key and settings.ai_folder_id:
+        if settings.fillers_enabled:
+            bg_tasks.append(asyncio.create_task(prewarm_fillers()))
+        if settings.voice_prewarm:
+            bg_tasks.append(asyncio.create_task(prewarm_cache()))
+    try:
+        yield
+    finally:
+        for t in bg_tasks:
+            t.cancel()
+        for t in bg_tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
 
 
 app = FastAPI(title="AI-ассистент ЦИК (демо)", version="1.0.0", lifespan=lifespan)

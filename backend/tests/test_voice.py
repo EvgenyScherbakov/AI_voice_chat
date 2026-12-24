@@ -1,9 +1,13 @@
-from backend.app import search_answer as search_answer_module
-from backend.app.ai_client import load_system_prompt, load_voice_instructions
-from backend.app.config import settings
-from backend.app.voice import _build_session_update, _is_web_search_call, _origin_ok
+import asyncio
 from datetime import date
 from types import SimpleNamespace
+
+from backend.app import search_answer as sa
+from backend.app import tts_live
+from backend.app.ai_client import load_system_prompt, load_voice_instructions
+from backend.app.config import settings
+from backend.app.tts_live import _build_tts_session_update
+from backend.app.voice import _build_session_update, _is_web_search_call, _origin_ok
 
 
 class FakeHeaders(dict):
@@ -19,79 +23,222 @@ class FakeWebSocket:
         self.headers = FakeHeaders(headers)
 
 
+class FakeStream:
+    def __init__(self, iterable):
+        self._it = iterable.__aiter__()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._it.__anext__()
+
+    async def close(self):
+        pass
+
+
 def test_session_update_payload():
     upd = _build_session_update()
-    assert upd['type'] == 'session.update'
-    s = upd['session']
-    assert s['type'] == 'realtime'
-    assert s['output_modalities'] == ['audio']
-    assert s['audio']['input']['format']['type'] == 'audio/pcm'
-    assert s['audio']['input']['format']['rate'] == settings.voice_sample_rate
-    vd = s['audio']['input']['turn_detection']
-    assert vd['type'] == 'server_vad'
-    assert vd['threshold'] >= 0.7
-    assert vd['silence_duration_ms'] >= 1500
-    assert vd['prefix_padding_ms'] >= 250
-    assert s['audio']['output']['voice'] == settings.ai_voice
-    # Realtime только озвучивает готовый ответ, поиск выполняется на бэкенде
-    assert 'дословно' in s['instructions']
-    assert 'tools' not in s
-    assert 'tool_choice' not in s
+    assert upd["type"] == "session.update"
+    s = upd["session"]
+    assert s["type"] == "realtime"
+    assert s["output_modalities"] == ["audio"]
+    assert s["audio"]["input"]["format"]["type"] == "audio/pcm"
+    assert s["audio"]["input"]["format"]["rate"] == settings.voice_sample_rate
+    vd = s["audio"]["input"]["turn_detection"]
+    assert vd["type"] == "server_vad"
+    assert vd["threshold"] == settings.vad_threshold
+    assert vd["silence_duration_ms"] == settings.vad_silence_ms
+    assert vd["prefix_padding_ms"] == 300
+    assert s["audio"]["output"]["voice"] == settings.ai_voice
+    # STT-сессия не генерирует ответы: поиск и TTS вынесены на бэкенд
+    assert "tools" not in s
+    assert "tool_choice" not in s
     assert date.today().isoformat() in load_voice_instructions()
     assert date.today().isoformat() in load_system_prompt()
 
 
-def test_voice_search_uses_forced_web_search(monkeypatch):
+def test_tts_session_update_is_output_only():
+    s = _build_tts_session_update()["session"]
+    assert s["output_modalities"] == ["audio"]
+    assert "input" not in s["audio"]
+    assert "turn_detection" not in s["audio"]
+    assert s["audio"]["output"]["voice"] == settings.ai_voice
+    assert s["audio"]["output"]["format"]["rate"] == settings.voice_sample_rate
+
+
+def test_sentence_splitting_keeps_abbreviations():
+    text = (
+        "Выборы прошли в г. Москве и т.д. "
+        "См. подробности у И. Иванова. "
+        "Единый день голосования — 20 сентября!"
+    )
+    sentences, rest = sa.split_sentences(text, final=True)
+    assert rest == ""
+    assert len(sentences) == 3
+    assert "г. Москве и т.д." in sentences[0]
+    assert "И. Иванова." in sentences[1]
+    assert "20 сентября!" in sentences[2]
+
+
+def test_spoken_text_strips_urls_and_markdown():
+    cleaned = sa.spoken_text("См. [сайт ЦИК](https://cikrf.ru/news/1) и http://example.org/page.")
+    assert "http" not in cleaned
+    assert "](https" not in cleaned
+    assert "сайт ЦИК" in cleaned
+    assert "()" not in cleaned
+    assert sa.spoken_text("Официальный сайт cikrf.ru.") == "Официальный сайт."
+    assert "Газета.Ru" in sa.spoken_text("Материалы «Газета.Ru» (https://www.gazeta.ru/a).")
+
+
+def test_cache_normalization_and_ttl(monkeypatch):
+    sa.clear_cache()
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 60)
+    sa._cache_set("Как найти участок?", "Ответ один.", [], "Как найти участок?")
+    assert sa._cache_get(sa.normalize_question("как найти, участок?")) is not None
+    # Ответ с «сегодня» не кэшируется
+    sa._cache_set("q2", "Сегодня 2026-12-24.", [], "новости")
+    assert sa._cache_get("q2") is None
+    # Новостной вопрос получает короткий TTL
+    sa._cache_set("q3", "Прошли выборы.", [], "последние новости")
+    assert sa._cache["q3"][3] <= sa._NEWS_TTL_CAP
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 0)
+    assert sa._cache_get("q3") is None
+    sa.clear_cache()
+
+
+def test_tool_choice_modes(monkeypatch):
+    monkeypatch.setattr(sa.settings, "voice_search_mode", "always")
+    assert sa._tool_choice_for("Что такое ДЭГ?") == "required"
+    monkeypatch.setattr(sa.settings, "voice_search_mode", "auto")
+    assert sa._tool_choice_for("Какие выборы проходили в 2026 году?") == "auto"
+    monkeypatch.setattr(sa.settings, "voice_search_mode", "smart")
+    assert sa._tool_choice_for("Какие выборы проходили в 2026 году?") == "required"
+    assert sa._tool_choice_for("Что такое Мобильный избиратель?") == "auto"
+
+
+def test_stream_answer_smart_kb_question_no_search(monkeypatch):
+    sa.clear_cache()
     captured = {}
+    events = [
+        {"type": "response.output_text.delta", "delta": "Механизм «Мобильный избиратель» позволяет проголосовать"},
+        {"type": "response.output_text.delta", "delta": " на другом участке. Заявление подаётся заранее."},
+        {"type": "response.completed"},
+    ]
+
+    async def _gen():
+        for ev in events:
+            yield ev
 
     class FakeResponses:
         async def create(self, **kwargs):
             captured.update(kwargs)
-            return {
-                "output": [
-                    {"type": "web_search_call"},
-                    {
-                        "type": "message",
-                        "content": [{"type": "output_text", "text": "По данным сайта ЦИК России состоялись выборы. http://cikrf.ru/news/1"}],
-                    },
-                ]
-            }
+            return FakeStream(_gen())
 
-    monkeypatch.setattr(search_answer_module.settings, "search_enabled", True)
-    monkeypatch.setattr(search_answer_module.settings, "search_domains", "cikrf.ru,gosuslugi.ru,izbirkom.ru")
-    monkeypatch.setattr(search_answer_module, "make_chat_client", lambda: SimpleNamespace(responses=FakeResponses()))
+    monkeypatch.setattr(sa.settings, "search_enabled", True)
+    monkeypatch.setattr(sa.settings, "voice_search_mode", "smart")
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 0)
+    monkeypatch.setattr(sa, "make_chat_client", lambda: SimpleNamespace(responses=FakeResponses()))
 
-    answer, sources, searched = __import__("asyncio").run(search_answer_module.search_and_answer("Какие выборы проходили в 2026 году?"))
+    out = asyncio.run(_collect(sa.stream_answer("Что такое Мобильный избиратель?")))
+    assert captured["tool_choice"] == "auto"
+    assert captured["stream"] is True
+    assert captured["store"] is False
+    assert captured["max_output_tokens"] == settings.voice_max_output_tokens
+    assert [e["type"] for e in out] == ["meta", "sentence", "sentence", "sources", "done"]
+    assert out[-1]["searched"] is False
+    assert "Мобильный избиратель" in out[1]["text"]
+
+
+def test_stream_answer_fresh_question_forces_search_and_sources(monkeypatch):
+    sa.clear_cache()
+    captured = {}
+
+    async def _gen():
+        yield {"type": "response.web_search_call.searching"}
+        yield {"type": "response.output_text.delta", "delta": "Единый день голосования — 20 сентября. "}
+        yield {"type": "response.output_text.delta", "delta": "Подробнее: https://cikrf.ru/news/1"}
+        yield {
+            "type": "response.completed",
+            "response": {
+                "output": [{
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "Единый день голосования — 20 сентября.",
+                        "annotations": [{"type": "url_citation", "url": "https://cikrf.ru/news/1", "title": "ЦИК"}],
+                    }],
+                }]
+            },
+        }
+
+    class FakeResponses:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return FakeStream(_gen())
+
+    monkeypatch.setattr(sa.settings, "search_enabled", True)
+    monkeypatch.setattr(sa.settings, "voice_search_mode", "smart")
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 0)
+    monkeypatch.setattr(sa.settings, "search_domains", "cikrf.ru,gosuslugi.ru,izbirkom.ru")
+    monkeypatch.setattr(sa, "make_chat_client", lambda: SimpleNamespace(responses=FakeResponses()))
+
+    out = asyncio.run(_collect(sa.stream_answer("Какие выборы проходили в 2026 году?")))
     assert captured["tool_choice"] == "required"
     assert captured["tools"][0]["type"] == "web_search"
     assert captured["tools"][0]["filters"]["allowed_domains"] == ["cikrf.ru", "gosuslugi.ru", "izbirkom.ru"]
     assert captured["store"] is False
     assert date.today().isoformat() in captured["instructions"]
-    assert searched is True
-    assert "http://" not in answer
-    assert "ЦИК России" in answer
-    assert sources == [{"url": "http://cikrf.ru/news/1", "title": ""}]
+    assert "searching" in [e["type"] for e in out]
+    assert out[-2]["items"] == [{"url": "https://cikrf.ru/news/1", "title": "ЦИК"}]
+    assert out[-1]["searched"] is True
+    assert all("https://" not in e.get("text", "") for e in out if e["type"] == "sentence")
+
+
+def test_cache_hit_skips_search(monkeypatch):
+    sa.clear_cache()
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 3600)
+    sa._cache_set("что такое мобильный избиратель", "Это голосование на другом участке.", [{"url": "https://cikrf.ru/a", "title": ""}], "q")
+    monkeypatch.setattr(sa, "make_chat_client", lambda: (_ for _ in ()).throw(AssertionError("должен быть cache hit")))
+    out = asyncio.run(_collect(sa.stream_answer("Что такое «Мобильный избиратель»?")))
+    assert out[0]["cache_hit"] is True
+    assert out[1]["text"] == "Это голосование на другом участке."
+    assert out[-2]["items"] == [{"url": "https://cikrf.ru/a", "title": ""}]
+    assert out[-1]["searched"] is False
+    sa.clear_cache()
 
 
 def test_voice_date_question_uses_current_date():
-    answer, _sources, searched = __import__("asyncio").run(search_answer_module.search_and_answer("Какая сегодня дата?"))
-    assert date.today().isoformat() in answer
-    assert searched is False
+    out = asyncio.run(_collect(sa.stream_answer("Какая сегодня дата?")))
+    assert date.today().isoformat() in out[1]["text"]
+    assert out[-1]["searched"] is False
+
+
+def test_filler_bank_uses_same_voice(monkeypatch):
+    monkeypatch.setattr(tts_live, "filler_bank", {0: "AAAA"})
+    monkeypatch.setattr(tts_live.settings, "fillers_enabled", True)
+    assert tts_live.get_filler(5) == "AAAA"
+    monkeypatch.setattr(tts_live.settings, "fillers_enabled", False)
+    assert tts_live.get_filler(0) is None
 
 
 def test_web_search_call_detection():
-    assert _is_web_search_call('response.output_item.added', {
-        'item': {'type': 'function_call', 'name': 'web_search'}
+    assert _is_web_search_call("response.output_item.added", {
+        "item": {"type": "function_call", "name": "web_search"}
     }) is True
-    assert _is_web_search_call('response.web_search_call.searching', {}) is True
-    assert _is_web_search_call('response.output_item.added', {
-        'item': {'type': 'function_call', 'name': 'other_tool'}
+    assert _is_web_search_call("response.web_search_call.searching", {}) is True
+    assert _is_web_search_call("response.output_item.added", {
+        "item": {"type": "function_call", "name": "other_tool"}
     }) is False
-    assert _is_web_search_call('response.audio_transcript.delta', {'delta': 'привет'}) is False
+    assert _is_web_search_call("response.audio_transcript.delta", {"delta": "привет"}) is False
 
 
 def test_origin_ok():
-    assert _origin_ok(FakeWebSocket({'origin': 'http://localhost:8080', 'host': 'localhost:8080'})) is True
-    assert _origin_ok(FakeWebSocket({'origin': 'https://demo.example.com', 'host': 'demo.example.com'})) is True
-    assert _origin_ok(FakeWebSocket({'origin': 'https://evil.example', 'host': 'demo.example.com'})) is False
-    assert _origin_ok(FakeWebSocket({'host': 'localhost:8080'})) is True
+    assert _origin_ok(FakeWebSocket({"origin": "http://localhost:8080", "host": "localhost:8080"})) is True
+    assert _origin_ok(FakeWebSocket({"origin": "https://demo.example.com", "host": "demo.example.com"})) is True
+    assert _origin_ok(FakeWebSocket({"origin": "https://evil.example", "host": "demo.example.com"})) is False
+    assert _origin_ok(FakeWebSocket({"host": "localhost:8080"})) is True
+
+
+async def _collect(agen):
+    return [ev async for ev in agen]

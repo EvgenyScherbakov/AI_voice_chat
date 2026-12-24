@@ -16,8 +16,20 @@ class Settings(BaseSettings):
     ai_model: str = "yandexgpt-5.1"
     ai_search_model: str = "aliceai-llm"
     ai_realtime_model: str = "speech-realtime-max-tts-live/latest"
+    ai_voice_answer_model: str = ""
+    tts_model: str = "speech-realtime-tts-live/latest"
     ai_voice: str = "sofia"
     voice_sample_rate: int = 16000
+
+    # Голосовой конвейер (латентность)
+    vad_silence_ms: int = 700
+    vad_threshold: float = 0.6
+    vad_grace_ms: int = 0
+    voice_search_mode: str = "smart"  # smart | auto | always
+    voice_cache_ttl: int = 3600
+    voice_prewarm: bool = False
+    voice_max_output_tokens: int = 250
+    fillers_enabled: bool = True
 
     # Веб-поиск (единый whitelist для текста и голоса)
     search_enabled: bool = True
@@ -48,6 +60,12 @@ class Settings(BaseSettings):
             raise ValueError("SEARCH_CONTEXT_SIZE должен быть low, medium или high")
         if len(parse_search_domains(self.search_domains)) > 5:
             raise ValueError("SEARCH_DOMAINS: не более 5 доменов")
+        if self.voice_search_mode not in ("smart", "auto", "always"):
+            raise ValueError("VOICE_SEARCH_MODE должен быть smart, auto или always")
+        if not (0.0 <= self.vad_threshold <= 1.0):
+            raise ValueError("VAD_THRESHOLD должен быть от 0 до 1")
+        if self.vad_silence_ms < 100 or self.vad_grace_ms < 0:
+            raise ValueError("Некорректные параметры VAD")
         return self
 
 

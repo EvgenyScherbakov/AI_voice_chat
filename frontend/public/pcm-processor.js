@@ -1,10 +1,10 @@
-// AudioWorklet: PCM16 mono чанки ~100 мс из микрофона (без MediaRecorder).
+// AudioWorklet: PCM16 mono чанки из микрофона (по умолчанию ~50 мс, без MediaRecorder).
 class PCMProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const opts = (options && options.processorOptions) || {};
     this.targetRate = opts.targetRate || sampleRate;
-    this.chunkMs = opts.chunkMs || 100;
+    this.chunkMs = opts.chunkMs || 50;
     this.inputRate = sampleRate;
     this._buffer = [];
     this._bufferSamples = 0;

@@ -63,22 +63,24 @@ def load_voice_search_instructions() -> str:
 
 
 def load_voice_instructions() -> str:
-    """Инструкции Realtime-сессии: только дословная озвучка готового ответа.
+    """Инструкции STT/VAD-сессии: только распознавание речи, без ответов.
 
-    Поиск и формирование ответа выполняются на бэкенде через Responses API
-    с обязательным web_search до того, как текст попадёт в Realtime TTS.
+    Поиск, формирование ответа и озвучка выполняются на бэкенде: Responses API
+    (с web_search по необходимости) и отдельное TTS-соединение.
     """
     today = date.today().isoformat()
     return (
-        "Ты — голосовой диктор AI-ассистента ЦИК России (демонстрационный стенд). "
+        "Ты — голосовой интерфейс AI-ассистента ЦИК России (демонстрационный стенд). "
         "Сегодня " + today + ". "
-        "Твоя единственная задача — дословно произнести вслух текст из последнего сообщения пользователя, "
-        "ничего не добавляя, не сокращая и не отвечая на содержащиеся в нём вопросы. "
-        "Не вызывай инструменты, не используй markdown и не произноси URL-адреса."
-    )
+        "Выполняй только распознавание входящей речи и Determination конца реплики. "
+        "Не формируй и не озвучивай ответы, не вызывай инструменты."
+    ).replace("Determination", "определение")
 
 
 def _folder_model(model: str) -> str:
+    model = (model or "").strip()
+    if not model or model.startswith("gpt://"):
+        return model
     folder = settings.ai_folder_id.strip()
     if not folder:
         # allow raw model for local mocking, but log
@@ -97,8 +99,19 @@ def get_responses_model() -> str:
     return _folder_model(settings.ai_search_model.strip())
 
 
+def get_voice_answer_model() -> str:
+    """Модель для голосовых ответов (AI_VOICE_ANSWER_MODEL или AI_SEARCH_MODEL)."""
+    return _folder_model((settings.ai_voice_answer_model or "").strip() or get_responses_model())
+
+
 def get_realtime_model() -> str:
+    """Модель STT/VAD-сессии (микрофон и транскрипция)."""
     return _folder_model(settings.ai_realtime_model.strip())
+
+
+def get_tts_model() -> str:
+    """Модель чистого TTS-соединения (без LLM-рассуждений)."""
+    return _folder_model(settings.tts_model.strip() or "speech-realtime-tts-live/latest")
 
 
 def make_chat_client() -> AsyncOpenAI:
@@ -114,7 +127,7 @@ def make_chat_client() -> AsyncOpenAI:
     )
 
 
-def realtime_ws_url() -> str:
+def realtime_ws_url(model: str | None = None) -> str:
     base = settings.ai_base_url.rstrip("/")
     # Convert https://... to wss://...
     if base.startswith("https://"):
@@ -123,7 +136,7 @@ def realtime_ws_url() -> str:
         ws_base = "ws://" + base[len("http://"):]
     else:
         ws_base = base
-    model = get_realtime_model()
+    model = model or get_realtime_model()
     from urllib.parse import quote
     return f"{ws_base}/v1/realtime/openai?model={quote(model, safe='')}"
 

@@ -1,8 +1,16 @@
-"""Voice endpoint: WS /api/voice -> Realtime TTS + обязательный веб-поиск на бэкенде.
+"""Voice endpoint: WS /api/voice.
 
-Поиск выполняется до озвучки через Responses API (tool_choice="required"),
-поэтому модель никогда не успевает ответить «не знаю» до получения свежих данных.
-В Realtime-сессии отключены инструменты: она только озвучивает готовый текст.
+Конвейер с низкой латентностью:
+  1. Отдельная Realtime-сессия (STT/VAD) — только микрофон и транскрипция.
+  2. Бэкенд (search_answer.py) — умный выбор веб-поиска и потоковая генерация
+     предложений; двухстадийная схема «поиск → озвучка» сохранена, так как
+     нативный web_search в Realtime на платформе работает ненадёжно.
+  3. Отдельное TTS-соединение (tts_live.py) — озвучка каждого готового
+     предложения по мере генерации, без LLM-рассуждений.
+
+Barge-in и склейка сегментов: при VAD 700 мс спекулятивный поиск может
+стартовать на паузе внутри фразы; если ответ ещё не звучал, транскрипт
+возвращается в начало pending_segments и склеивается с продолжением.
 """
 from __future__ import annotations
 
@@ -10,7 +18,7 @@ import asyncio
 import json
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import websockets
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -20,8 +28,9 @@ ClientConnection = Any  # websockets connection type (version-dependent)
 from .ai_client import load_voice_instructions, realtime_headers, realtime_ws_url
 from .auth import decode_token, COOKIE_NAME
 from .config import settings
-from .search_answer import search_and_answer
+from .search_answer import stream_answer
 from .security import _host_from_url
+from .tts_live import LiveTTSConnection, ensure_filler
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +40,6 @@ router = APIRouter()
 _active_voice: Dict[str, float] = {}
 _active_lock = asyncio.Lock()
 
-# Порог и пауза подобраны для длинных русских фраз с короткими паузами внутри:
-# раньше server_vad (0.5 / 800 мс) завершал реплику, пока пользователь ещё говорил.
-VAD_THRESHOLD = 0.7
-VAD_SILENCE_MS = 2500
 VAD_PREFIX_PADDING_MS = 300
 
 
@@ -102,6 +107,7 @@ def _is_web_search_call(event_type: str, payload: Dict[str, Any]) -> bool:
 
 
 def _build_session_update() -> Dict[str, Any]:
+    """Session.update для STT/VAD-соединения (без генерации ответов)."""
     session: Dict[str, Any] = {
         "type": "realtime",
         "instructions": load_voice_instructions(),
@@ -111,8 +117,8 @@ def _build_session_update() -> Dict[str, Any]:
                 "format": {"type": "audio/pcm", "rate": settings.voice_sample_rate},
                 "turn_detection": {
                     "type": "server_vad",
-                    "threshold": VAD_THRESHOLD,
-                    "silence_duration_ms": VAD_SILENCE_MS,
+                    "threshold": settings.vad_threshold,
+                    "silence_duration_ms": settings.vad_silence_ms,
                     "prefix_padding_ms": VAD_PREFIX_PADDING_MS,
                 },
             },
@@ -122,11 +128,7 @@ def _build_session_update() -> Dict[str, Any]:
             },
         },
     }
-    # Realtime не вызываем: обязательный поиск выполняется до TTS через Responses API.
-    return {
-        "type": "session.update",
-        "session": session,
-    }
+    return {"type": "session.update", "session": session}
 
 
 @router.websocket("/api/voice")
@@ -168,18 +170,39 @@ async def voice_ws(ws: WebSocket):
     stop_event = asyncio.Event()
     muted = False
     up_send_lock = asyncio.Lock()
-    transcript_queue: asyncio.Queue[str] = asyncio.Queue()
 
-    # Состояние управления ответами Realtime
-    tts_response_id: Optional[str] = None
-    expecting_tts = False
-    cancelled_ids: set[str] = set()
-    turn_generation = 0
+    pending_segments: List[str] = []
+    answer_started = False
+    fire_task: Optional[asyncio.Task] = None
+    filler_task: Optional[asyncio.Task] = None
     current_turn_task: Optional[asyncio.Task] = None
+    current_turn_text = ""
+    turn_generation = 0
+    turn_counter = 0
+    tts: Optional[LiveTTSConnection] = None
+    debug_mode = "debug=1" in (ws.url.query or "")
+    timings: Dict[str, float] = {}
+    cancelled_ids: set[str] = set()
+
+    def mark(key: str) -> None:
+        timings[key] = time.monotonic()
+
+    def timing_payload() -> Optional[Dict[str, Any]]:
+        if not debug_mode or "t0" not in timings:
+            return None
+        base = timings["t0"]
+        ms = {k: int((v - base) * 1000) for k, v in timings.items() if k in ("t0", "t1", "t2", "t3", "t4")}
+        return {"type": "timing", "ms": ms}
 
     async def cleanup():
-        nonlocal upstream
+        nonlocal upstream, tts, fire_task, filler_task
         stop_event.set()
+        for task in (fire_task, filler_task, current_turn_task):
+            if task is not None and not task.done():
+                task.cancel()
+        if tts is not None:
+            await tts.close()
+            tts = None
         if upstream is not None:
             try:
                 await upstream.close()
@@ -193,15 +216,14 @@ async def voice_ws(ws: WebSocket):
         async with up_send_lock:
             await _send_upstream(upstream, payload)
 
-    async def cancel_response(resp_id: Optional[str]) -> None:
-        nonlocal expecting_tts
-        if resp_id:
-            cancelled_ids.add(resp_id)
-            try:
-                await send_up({"type": "response.cancel", "response_id": resp_id})
-            except Exception:
-                pass
-        expecting_tts = False
+    async def cancel_stt_response(resp_id: Optional[str]) -> None:
+        if not resp_id:
+            return
+        cancelled_ids.add(resp_id)
+        try:
+            await send_up({"type": "response.cancel", "response_id": resp_id})
+        except Exception:
+            pass
 
     async def heartbeat(up: ClientConnection):
         try:
@@ -214,88 +236,169 @@ async def voice_ws(ws: WebSocket):
         except asyncio.CancelledError:
             return
 
-    async def run_turn(transcript: str, gen: int) -> None:
-        """Один голосовой оборот: транскрипт → обязательный поиск → озвучка готового ответа."""
-        nonlocal tts_response_id, expecting_tts
-        await _send_json(ws, {"type": "user_transcript", "text": transcript})
-        if settings.search_enabled:
-            await _send_json(ws, {"type": "searching"})
+    async def speak_worker(sentence_queue: "asyncio.Queue[str | None]", gen: int) -> None:
+        """Последовательная озвучка предложений; конвейер работает параллельно генерации."""
+        nonlocal answer_started, tts
+        if tts is None:
+            tts = LiveTTSConnection()
+        first_delta = True
+        timing_sent = False
+        while not stop_event.is_set():
+            item = await sentence_queue.get()
+            if item is None:
+                return
+            if gen != turn_generation:
+                return
 
+            async def on_delta(delta: str):
+                nonlocal first_delta, answer_started, timing_sent
+                if gen != turn_generation or stop_event.is_set():
+                    return
+                if first_delta:
+                    first_delta = False
+                    answer_started = True
+                    mark("t3")
+                await _send_json(ws, {"type": "audio", "data": delta, "filler": False})
+                if debug_mode and not timing_sent and "t4" in timings:
+                    timing_sent = True
+                    pl = timing_payload()
+                    if pl:
+                        await _send_json(ws, pl)
+
+            ok = await tts.speak(item, on_delta=on_delta)
+            if not ok or gen != turn_generation:
+                return
+
+    async def send_filler(idx: int, gen: int) -> None:
+        nonlocal filler_task
+        filler_task = None
         try:
-            answer, _sources, searched = await search_and_answer(transcript)
+            data = await ensure_filler(idx)
+            if data and gen == turn_generation and not answer_started and not stop_event.is_set():
+                await _send_json(ws, {"type": "audio", "data": data, "filler": True})
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logger.exception("Voice search_and_answer failed: %s", type(e).__name__)
-            await _send_json(ws, {"type": "error", "message": "Не удалось получить ответ. Попробуйте ещё раз."})
-            await _send_json(ws, {"type": "turn_done"})
-            return
+            logger.debug("Filler skipped: %s", type(e).__name__)
 
-        if gen != turn_generation:
-            return
-        if not answer:
-            await _send_json(ws, {"type": "error", "message": "Не удалось получить ответ. Попробуйте ещё раз."})
-            await _send_json(ws, {"type": "turn_done"})
-            return
-
-        logger.info("Voice turn: searched=%s transcript=%r answer=%r", searched, transcript[:120], answer[:160])
-        await _send_json(ws, {"type": "assistant_text_delta", "delta": answer})
-
-        # Передаём уже проверенный ответ в Realtime только для озвучки.
+    async def run_turn(transcript: str, gen: int) -> None:
+        """Один голосовой оборот: потоковый ответ → конвейер TTS → источники."""
+        nonlocal tts, filler_task, answer_started
+        sentence_queue: "asyncio.Queue[str | None]" = asyncio.Queue()
+        speaker_task = asyncio.create_task(speak_worker(sentence_queue, gen))
+        sources: List[Dict[str, str]] = []
+        done_text = ""
+        first_sentence = False
+        search_announced = False
         try:
-            expecting_tts = True
-            await send_up({
-                "type": "conversation.item.create",
-                "item": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": answer}],
-                },
-            })
-            await send_up({"type": "response.create"})
+            async for ev in stream_answer(transcript):
+                if gen != turn_generation or stop_event.is_set():
+                    return
+                et = ev.get("type")
+                if et == "meta":
+                    mark("t1")
+                    # При гарантированном поиске (required) филлер стартует сразу,
+                    # не дожидаясь первого события поиска от платформы.
+                    if not ev.get("cache_hit") and ev.get("tool_choice") == "required":
+                        search_announced = True
+                        await _send_json(ws, {"type": "searching"})
+                        idx = turn_counter
+                        filler_task = asyncio.create_task(send_filler(idx, gen))
+                elif et == "searching":
+                    if not search_announced:
+                        search_announced = True
+                        await _send_json(ws, {"type": "searching"})
+                elif et == "sentence":
+                    if not first_sentence:
+                        first_sentence = True
+                        answer_started = True
+                        mark("t2")
+                        await _send_json(ws, {"type": "user_transcript", "text": transcript})
+                        await _send_json(ws, {"type": "answer_started"})
+                    await _send_json(ws, {"type": "assistant_text_delta", "delta": ev["text"] + " "})
+                    sentence_queue.put_nowait(ev["text"])
+                elif et == "sources":
+                    sources = ev.get("items") or []
+                elif et == "done":
+                    done_text = ev.get("text") or ""
+                elif et == "error":
+                    await _send_json(ws, {"type": "error", "message": ev.get("message") or "Не удалось получить ответ. Попробуйте ещё раз."})
+                    await _send_json(ws, {"type": "turn_done"})
+                    return
+            if gen != turn_generation or stop_event.is_set():
+                return
+            logger.info("Voice turn: transcript=%r answer=%r sources=%d", transcript[:120], done_text[:160], len(sources))
+            sentence_queue.put_nowait(None)
+            await asyncio.wait_for(speaker_task, timeout=45.0)
+            if gen != turn_generation or stop_event.is_set():
+                return
+            payload: Dict[str, Any] = {"type": "turn_done"}
+            if debug_mode:
+                pl = timing_payload()
+                if pl:
+                    payload["timing"] = pl["ms"]
+            await _send_json(ws, payload)
+            # Источники показываются в оверлее после завершения оборота
+            if sources:
+                await _send_json(ws, {"type": "sources", "items": sources})
         except asyncio.CancelledError:
             raise
-        except Exception:
-            expecting_tts = False
-            await _send_json(ws, {"type": "turn_done"})
-
-    async def turn_worker():
-        nonlocal current_turn_task
-        while not stop_event.is_set():
-            try:
-                transcript = await asyncio.wait_for(transcript_queue.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                return
-            # Если за время поиска накопились новые реплики, берём только последнюю.
-            while not transcript_queue.empty():
+        except Exception as e:
+            logger.exception("Voice turn failed: %s", type(e).__name__)
+            if gen == turn_generation and not stop_event.is_set():
+                await _send_json(ws, {"type": "error", "message": "Не удалось получить ответ. Попробуйте ещё раз."})
+                await _send_json(ws, {"type": "turn_done"})
+        finally:
+            if not speaker_task.done():
+                speaker_task.cancel()
                 try:
-                    transcript = transcript_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-            transcript = (transcript or "").strip()
-            if not transcript:
-                continue
-            gen = turn_generation
-            current_turn_task = asyncio.create_task(run_turn(transcript, gen))
-            try:
-                await current_turn_task
-            except asyncio.CancelledError:
-                if stop_event.is_set():
-                    raise
-            finally:
-                current_turn_task = None
+                    await speaker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+    async def fire_pending() -> None:
+        """Склеить накопленные сегменты и запустить оборот."""
+        nonlocal fire_task, current_turn_task, current_turn_text, turn_counter
+        fire_task = None
+        segments = [s.strip() for s in pending_segments if s.strip()]
+        pending_segments.clear()
+        if not segments or stop_event.is_set():
+            return
+        transcript = " ".join(segments)
+        current_turn_text = transcript
+        gen = turn_generation
+        turn_counter += 1
+        current_turn_task = asyncio.create_task(run_turn(transcript, gen))
+        try:
+            await current_turn_task
+        except asyncio.CancelledError:
+            if stop_event.is_set():
+                raise
+        finally:
+            current_turn_task = None
+
+    def schedule_fire() -> None:
+        nonlocal fire_task
+        if fire_task is not None and not fire_task.done():
+            fire_task.cancel()
+        grace = max(0, settings.vad_grace_ms) / 1000.0
+
+        async def _delayed():
+            if grace > 0:
+                await asyncio.sleep(grace)
+            await fire_pending()
+
+        fire_task = asyncio.create_task(_delayed())
 
     async def upstream_to_client(up: ClientConnection):
-        nonlocal tts_response_id, expecting_tts, turn_generation
+        nonlocal turn_generation, answer_started, pending_segments, current_turn_text, timings
         try:
             async for raw in up:
                 if stop_event.is_set():
                     return
                 if isinstance(raw, (bytes, bytearray)):
                     try:
-                        raw = raw.decode('utf-8')
+                        raw = raw.decode("utf-8")
                     except Exception:
                         continue
                 try:
@@ -309,41 +412,39 @@ async def voice_ws(ws: WebSocket):
                 if mtype == "session.created":
                     await _send_json(ws, {"type": "ready"})
                 elif mtype == "input_audio_buffer.speech_started":
-                    # Barge-in: отменяем незавершённый поиск/озвучку и отбрасываем устаревший ответ.
+                    # Barge-in: гасим поиск/филлер/озвучку.
                     turn_generation += 1
+                    if fire_task is not None and not fire_task.done():
+                        fire_task.cancel()
+                    if filler_task is not None and not filler_task.done():
+                        filler_task.cancel()
                     if current_turn_task is not None and not current_turn_task.done():
                         current_turn_task.cancel()
-                    while not transcript_queue.empty():
-                        try:
-                            transcript_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                    await cancel_response(tts_response_id)
-                    tts_response_id = None
+                    if tts is not None:
+                        await tts.cancel()
+                    if not answer_started:
+                        # Ответ ещё не звучал: поиск был спекулятивным, это продолжение фразы.
+                        if current_turn_text:
+                            pending_segments = [current_turn_text] + [s for s in pending_segments if s.strip()]
+                    else:
+                        # Ответ уже звучал: новый вопрос.
+                        pending_segments.clear()
+                    answer_started = False
+                    current_turn_text = ""
+                    timings.clear()
                     await _send_json(ws, {"type": "user_speech_started"})
                 elif mtype == "conversation.item.input_audio_transcription.completed":
-                    transcript = msg.get("transcript") or ""
-                    if transcript.strip():
-                        await transcript_queue.put(transcript.strip())
+                    transcript = (msg.get("transcript") or "").strip()
+                    if transcript:
+                        if "t0" not in timings:
+                            mark("t0")
+                        pending_segments.append(transcript)
+                        schedule_fire()
                 elif mtype == "response.created":
-                    if expecting_tts:
-                        expecting_tts = False
-                        tts_response_id = resp_id
-                    else:
-                        # Автоматический ответ по VAD: отменяем, пока модель не начала говорить.
-                        await cancel_response(resp_id)
-                elif mtype in ("response.output_audio.delta", "response.audio.delta"):
-                    rid = msg.get("response_id")
-                    is_tts = (rid == tts_response_id) if rid else (tts_response_id is not None)
-                    delta = msg.get("delta")
-                    if is_tts and delta:
-                        await _send_json(ws, {"type": "audio", "data": delta})
+                    # Автоответ STT-сессии по VAD не допустим.
+                    await cancel_stt_response(resp_id)
                 elif mtype == "response.done":
-                    if resp_id in cancelled_ids:
-                        cancelled_ids.discard(resp_id)
-                    elif resp_id == tts_response_id or (resp_id is None and tts_response_id is not None):
-                        tts_response_id = None
-                        await _send_json(ws, {"type": "turn_done"})
+                    cancelled_ids.discard(resp_id)
                 elif mtype == "error":
                     err = msg.get("error") or {}
                     err_msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -378,12 +479,14 @@ async def voice_ws(ws: WebSocket):
                     data = msg.get("data")
                     if not data or not isinstance(data, str):
                         continue
-                    # basic size guard (approx 100ms pcm16 16k mono = 3200 bytes -> ~4267 b64 chars)
+                    # 50 мс pcm16 16k mono = 1600 байт -> ~2134 b64-символа
                     if len(data) > 200_000:
                         continue
                     await send_up({"type": "input_audio_buffer.append", "audio": data})
                 elif mtype == "mute":
                     muted = bool(msg.get("value"))
+                elif mtype == "playback_started" and debug_mode:
+                    mark("t4")
                 else:
                     continue
         except WebSocketDisconnect:
@@ -427,7 +530,6 @@ async def voice_ws(ws: WebSocket):
         tasks = [
             asyncio.create_task(upstream_to_client(upstream)),
             asyncio.create_task(client_to_upstream(upstream)),
-            asyncio.create_task(turn_worker()),
             asyncio.create_task(heartbeat(upstream)),
             asyncio.create_task(max_duration_watch()),
         ]

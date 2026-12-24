@@ -6,17 +6,34 @@ interface Props {
   onClose: () => void
 }
 
+interface SourceItem {
+  url: string
+  title?: string
+}
+
 interface TranscriptEntry {
   id: number
   role: 'user' | 'assistant'
   text: string
+  sources?: SourceItem[]
 }
 
 const TARGET_SAMPLE_RATE = 16000
-const CHUNK_MS = 100
+const CHUNK_MS = 50
+// Джиттер-буфер сглаживает поступление чанков TTS, не задерживая первый звук.
+const JITTER_BUFFER_S = 0.08
+const DEBUG = new URLSearchParams(window.location.search).get('debug') === '1'
 
 function isSecure() {
   return window.isSecureContext || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'
+}
+
+function sourceHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return url
+  }
 }
 
 function floatTo16BitPCM(float32: Float32Array): Int16Array {
@@ -61,6 +78,16 @@ function resampleToTarget(input: Float32Array, inRate: number, outRate: number):
   return out
 }
 
+function formatTiming(ms: Record<string, number>): string {
+  const v = (k: string) => (typeof ms[k] === 'number' ? `${ms[k]} мс` : '—')
+  return [
+    `до поиска ${v('t1')}`,
+    `первое предложение ${v('t2')}`,
+    `первый звук ${v('t3')}`,
+    `воспроизведение ${v('t4')}`,
+  ].join(' · ')
+}
+
 export function VoiceOverlay({ onClose }: Props) {
   const [state, setState] = useState<VoiceState>('connecting')
   const [statusText, setStatusText] = useState('Подключение…')
@@ -68,6 +95,7 @@ export function VoiceOverlay({ onClose }: Props) {
   const [entries, setEntries] = useState<TranscriptEntry[]>([])
   const [muted, setMuted] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
+  const [timing, setTiming] = useState<Record<string, number> | null>(null)
   const [secure] = useState(isSecure())
   const targetRateRef = useRef(TARGET_SAMPLE_RATE)
 
@@ -79,6 +107,9 @@ export function VoiceOverlay({ onClose }: Props) {
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
   const playQueueTimeRef = useRef<number>(0)
   const playingSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set())
+  const fillerSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set())
+  const fillerPlayingRef = useRef(false)
+  const playbackStartedSentRef = useRef(false)
   const mountedRef = useRef(true)
   const entryIdRef = useRef(0)
   const newAssistantTurnRef = useRef(true)
@@ -89,6 +120,7 @@ export function VoiceOverlay({ onClose }: Props) {
     entryIdRef.current = 0
     newAssistantTurnRef.current = true
     setEntries([])
+    setTiming(null)
   }
 
   const setVoiceState = (s: VoiceState, text: string) => {
@@ -112,6 +144,8 @@ export function VoiceOverlay({ onClose }: Props) {
       try { s.stop() } catch {}
     }
     playingSourcesRef.current.clear()
+    fillerSourcesRef.current.clear()
+    fillerPlayingRef.current = false
     // close contexts
     const ac = audioCtxRef.current
     audioCtxRef.current = null
@@ -142,13 +176,28 @@ export function VoiceOverlay({ onClose }: Props) {
       try { s.stop() } catch {}
     }
     playingSourcesRef.current.clear()
+    fillerSourcesRef.current.clear()
+    fillerPlayingRef.current = false
     const ctx = playCtxRef.current
     if (ctx) {
       playQueueTimeRef.current = ctx.currentTime
     }
   }, [])
 
-  const playPcmBase64 = useCallback(async (b64: string) => {
+  const stopFiller = useCallback(() => {
+    for (const s of fillerSourcesRef.current) {
+      try { s.stop() } catch {}
+      playingSourcesRef.current.delete(s)
+    }
+    fillerSourcesRef.current.clear()
+    fillerPlayingRef.current = false
+    const ctx = playCtxRef.current
+    if (ctx) {
+      playQueueTimeRef.current = ctx.currentTime + JITTER_BUFFER_S
+    }
+  }, [])
+
+  const playPcmBase64 = useCallback(async (b64: string, filler: boolean) => {
     try {
       let ctx = playCtxRef.current
       if (!ctx) {
@@ -158,6 +207,18 @@ export function VoiceOverlay({ onClose }: Props) {
       if (ctx.state === 'suspended') {
         try { await ctx.resume() } catch {}
       }
+      if (!filler) {
+        if (fillerPlayingRef.current) stopFiller()
+        if (DEBUG && !playbackStartedSentRef.current) {
+          playbackStartedSentRef.current = true
+          const ws = wsRef.current
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'playback_started' }))
+          }
+        }
+      } else {
+        fillerPlayingRef.current = true
+      }
       const int16 = base64ToInt16(b64)
       const float32 = new Float32Array(int16.length)
       for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768
@@ -166,16 +227,33 @@ export function VoiceOverlay({ onClose }: Props) {
       const source = ctx.createBufferSource()
       source.buffer = buffer
       source.connect(ctx.destination)
-      const startAt = Math.max(ctx.currentTime + 0.02, playQueueTimeRef.current)
+      const startAt = Math.max(ctx.currentTime + JITTER_BUFFER_S, playQueueTimeRef.current)
       source.start(startAt)
       playQueueTimeRef.current = startAt + buffer.duration
       playingSourcesRef.current.add(source)
+      if (filler) fillerSourcesRef.current.add(source)
       source.onended = () => {
         playingSourcesRef.current.delete(source)
+        fillerSourcesRef.current.delete(source)
       }
     } catch (e) {
       console.error('playback error', e)
     }
+  }, [stopFiller])
+
+  const attachSources = useCallback((items: SourceItem[]) => {
+    if (!Array.isArray(items) || items.length === 0) return
+    setEntries((prev) => {
+      const idx = [...prev].reverse().findIndex((e) => e.role === 'assistant')
+      if (idx === -1) return prev
+      const pos = prev.length - 1 - idx
+      const existing = prev[pos].sources || []
+      const merged = [...existing]
+      for (const s of items) {
+        if (s?.url && !merged.some((x) => x.url === s.url)) merged.push(s)
+      }
+      return [...prev.slice(0, pos), { ...prev[pos], sources: merged }, ...prev.slice(pos + 1)]
+    })
   }, [])
 
   const start = useCallback(async () => {
@@ -238,7 +316,7 @@ export function VoiceOverlay({ onClose }: Props) {
 
       // WS
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const wsUrl = `${proto}//${window.location.host}/api/voice`
+      const wsUrl = `${proto}//${window.location.host}/api/voice${DEBUG ? '?debug=1' : ''}`
       const ws = new WebSocket(wsUrl)
       wsRef.current = ws
 
@@ -274,9 +352,11 @@ export function VoiceOverlay({ onClose }: Props) {
             setVoiceState('listening', 'Слушаю вас')
             break
           case 'user_speech_started':
-            // Barge-in: прерываем ответ, но сохраняем предыдущие реплики диалога
+            // Barge-in: прерываем филлер/ответ, но сохраняем предыдущие реплики диалога
             stopPlayback()
+            playbackStartedSentRef.current = false
             newAssistantTurnRef.current = true
+            setTiming(null)
             setVoiceState('listening', 'Слушаю вас')
             break
           case 'user_transcript': {
@@ -286,9 +366,15 @@ export function VoiceOverlay({ onClose }: Props) {
               setEntries((prev) => [...prev, { id, role: 'user', text }])
               newAssistantTurnRef.current = true
             }
-            setVoiceState('thinking', 'Обрабатываю запрос…')
             break
           }
+          case 'searching':
+            setVoiceState('thinking', 'Ищу информацию…')
+            break
+          case 'answer_started':
+            playbackStartedSentRef.current = false
+            setVoiceState('speaking', 'Отвечаю…')
+            break
           case 'assistant_text_delta': {
             const delta = msg.delta || ''
             if (!delta) break
@@ -303,19 +389,24 @@ export function VoiceOverlay({ onClose }: Props) {
               }
               return [...prev.slice(0, -1), { ...last, text: last.text + delta }]
             })
-            setVoiceState('speaking', 'Отвечаю')
+            setVoiceState('speaking', 'Отвечаю…')
             break
           }
           case 'audio':
             if (msg.data) {
-              setVoiceState('speaking', 'Отвечаю')
-              void playPcmBase64(msg.data)
+              const filler = Boolean(msg.filler)
+              if (!filler) setVoiceState('speaking', 'Отвечаю…')
+              void playPcmBase64(msg.data, filler)
             }
             break
-          case 'searching':
-            setVoiceState('thinking', 'Ищу информацию…')
+          case 'sources':
+            attachSources(msg.items || [])
+            break
+          case 'timing':
+            if (DEBUG && msg.ms) setTiming(msg.ms)
             break
           case 'turn_done':
+            if (msg.timing && DEBUG) setTiming(msg.timing)
             newAssistantTurnRef.current = true
             setVoiceState('listening', 'Слушаю вас')
             break
@@ -365,7 +456,7 @@ export function VoiceOverlay({ onClose }: Props) {
       cleanupAudio()
       closeWs()
     }
-  }, [cleanupAudio, closeWs, playPcmBase64, secure, stopPlayback])
+  }, [attachSources, cleanupAudio, closeWs, playPcmBase64, secure, stopPlayback])
 
   const mutedRef = useRef(false)
   useEffect(() => { mutedRef.current = muted }, [muted])
@@ -423,11 +514,32 @@ export function VoiceOverlay({ onClose }: Props) {
             <div key={e.id} className={`v-entry ${e.role}`}>
               <div className="who">{e.role === 'user' ? 'Вы' : 'Ассистент'}</div>
               <div className="text">{e.text}</div>
+              {e.sources && e.sources.length > 0 && (
+                <div className="src-row v-src-row" aria-label="Источники">
+                  {e.sources.map((s) => (
+                    <a
+                      key={s.url}
+                      className="src"
+                      href={s.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={s.title || sourceHost(s.url)}
+                    >
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                        <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                        <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                      </svg>
+                      <span>{sourceHost(s.url)}</span>
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
           ))
         )}
       </div>
 
+      {DEBUG && timing && <div className="v-timing">{formatTiming(timing)}</div>}
       {errorText && <div className="v-error" role="alert">{errorText}</div>}
 
       <div className="v-controls">
