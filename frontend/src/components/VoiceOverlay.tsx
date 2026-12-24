@@ -123,7 +123,6 @@ export function VoiceOverlay({ onClose, initialMessages = [], onTurnComplete, on
   const turnSourcesRef = useRef<SourceItem[]>([])
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const closedRef = useRef(false)
-  const [textInput, setTextInput] = useState('')
 
   const resetTranscript = () => {
     entryIdRef.current = 0
@@ -518,16 +517,6 @@ export function VoiceOverlay({ onClose, initialMessages = [], onTurnComplete, on
     onResetContext?.()
   }
 
-  const submitTextQuestion = (e?: React.FormEvent) => {
-    e?.preventDefault()
-    const text = textInput.trim()
-    if (!text) return
-    setTextInput('')
-    const id = ++entryIdRef.current
-    setEntries((prev) => [...prev, { id, role: 'user', text }])
-    sendWs({ type: 'text_question', text })
-  }
-
   const toggleMute = () => {
     const next = !muted
     setMuted(next)
@@ -638,20 +627,6 @@ export function VoiceOverlay({ onClose, initialMessages = [], onTurnComplete, on
           </svg>
         </button>
       </div>
-
-      <form className="v-text-form" onSubmit={submitTextQuestion}>
-        <input
-          type="text"
-          className="v-text-input"
-          placeholder="Напишите вопрос, если не хотите говорить"
-          value={textInput}
-          onChange={(e) => setTextInput(e.target.value)}
-          disabled={state === 'connecting' || state === 'error'}
-        />
-        <button className="v-text-send" type="submit" aria-label="Отправить" disabled={!textInput.trim() || state === 'connecting' || state === 'error'}>
-          →
-        </button>
-      </form>
 
       <p className="v-hint">
         Чтобы ассистент слышал вас — говорите после сигнала. Для лучшей работы используйте наушники.
