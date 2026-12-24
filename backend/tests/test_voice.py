@@ -255,6 +255,156 @@ def test_tts_waits_for_configured_voice(monkeypatch):
     assert conn._voice_ready.is_set()
 
 
+def test_audio_cache_hit_returns_chunks_without_tts():
+    import base64
+
+    tts_live.clear_audio_cache()
+    text = "Проверка аудио-кэша."
+    chunks = [b"\x01\x00" * 10, b"\x02\x00" * 5]
+
+    class NoTTSConnection(tts_live.LiveTTSConnection):
+        async def connect(self):  # noqa: D401
+            raise AssertionError("TTS не должен вызываться при cache hit")
+
+    async def scenario():
+        await tts_live._audio_cache_set(tts_live._audio_key(text), chunks)
+        got = []
+
+        async def on_delta(delta):
+            got.append(base64.b64decode(delta))
+
+        ok = await NoTTSConnection().speak(text, on_delta=on_delta)
+        return ok, got
+
+    ok, got = asyncio.run(scenario())
+    assert ok is True
+    assert got == chunks
+    tts_live.clear_audio_cache()
+
+
+def test_audio_cache_lru_evicts_oldest():
+    tts_live.clear_audio_cache()
+
+    async def fill():
+        for i in range(tts_live.AUDIO_CACHE_MAX + 1):
+            await tts_live._audio_cache_set(tts_live._audio_key(f"text-{i}"), [b"x"])
+        return list(tts_live._audio_cache.keys())
+
+    keys = asyncio.run(fill())
+    assert len(keys) == tts_live.AUDIO_CACHE_MAX
+    assert tts_live._audio_key("text-0") not in keys
+    assert tts_live._audio_key(f"text-{tts_live.AUDIO_CACHE_MAX}") in keys
+    tts_live.clear_audio_cache()
+
+
+def test_audio_cache_key_depends_on_voice(monkeypatch):
+    monkeypatch.setattr(tts_live.settings, "ai_voice", "sofia")
+    a = tts_live._audio_key("текст")
+    monkeypatch.setattr(tts_live.settings, "ai_voice", "denis")
+    b = tts_live._audio_key("текст")
+    assert a != b
+
+
+def test_warmup_opens_connection(monkeypatch):
+    conn = tts_live.LiveTTSConnection()
+    calls = []
+
+    async def fake_connect():
+        calls.append(1)
+
+    monkeypatch.setattr(conn, "connect", fake_connect)
+    asyncio.run(conn.warmup())
+    assert calls == [1]
+
+
+def test_first_segment_cuts_on_comma_after_eight_words():
+    text = (
+        "Первое второе третье четвёртое пятое шестое седьмое восьмое, "
+        "девятое десятое одиннадцатое"
+    )
+    out, rest = sa.split_sentences(text, first_segment=True)
+    assert out == ["Первое второе третье четвёртое пятое шестое седьмое восьмое,"]
+    assert rest.lstrip().startswith("девятое")
+    # Без флага раннего сегмента не режем
+    out2, _ = sa.split_sentences(text)
+    assert out2 == []
+
+
+def test_first_segment_requires_ten_words():
+    out, _ = sa.split_sentences("Один, два, три", first_segment=True)
+    assert out == []
+
+
+def test_short_answer_batched_into_one_sentence():
+    text = "Первое предложение. Второе предложение."
+    assert len(text) < sa.SHORT_ANSWER_CHARS
+    assert sa.answer_sentences(text) == [text]
+    # Длинный ответ по-прежнему режется по предложениям
+    long_text = " ".join(["Это предложение номер один."] * 12)
+    assert len(sa.answer_sentences(long_text)) > 1
+
+
+def test_needs_fresh_data():
+    assert sa.needs_fresh_data("Какие выборы проходят в 2026 году?") is True
+    assert sa.needs_fresh_data("Что такое Мобильный избиратель?") is False
+
+
+def test_prewarm_cache_also_warms_audio(monkeypatch):
+    monkeypatch.setattr(sa, "PREWARM_QUESTIONS", ["тестовый вопрос"])
+    monkeypatch.setattr(sa, "_cache", {})
+
+    async def fake_search(question, history=None):
+        return "Короткий ответ для прогрева.", [], False
+
+    monkeypatch.setattr(sa, "search_and_answer", fake_search)
+
+    captured = {}
+
+    async def fake_prewarm(phrases):
+        captured["phrases"] = list(phrases)
+        return len(phrases)
+
+    monkeypatch.setattr(tts_live, "prewarm_phrases", fake_prewarm)
+    asyncio.run(sa.prewarm_cache())
+    assert captured["phrases"] == ["Короткий ответ для прогрева."]
+
+
+def test_cache_hit_reuses_streamed_segments(monkeypatch):
+    sa.clear_cache()
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 3600)
+    sa._cache_set(
+        "повторный вопрос",
+        "Первый сегмент, который резали раньше. Второй сегмент.",
+        [],
+        "повторный вопрос",
+        segments=["Первый сегмент, который резали раньше,", "Второй сегмент."],
+    )
+    out = asyncio.run(_collect(sa.stream_answer("повторный вопрос")))
+    sentences = [e["text"] for e in out if e["type"] == "sentence"]
+    assert sentences == ["Первый сегмент, который резали раньше,", "Второй сегмент."]
+    sa.clear_cache()
+
+
+def test_repeat_same_question_uses_cache(monkeypatch):
+    sa.clear_cache()
+    monkeypatch.setattr(sa.settings, "voice_cache_ttl", 3600)
+    q = "Как проголосовать в Москве?"
+    sa._cache_set(sa.cache_key(q, None), "Нужен Мобильный избиратель.", [], q)
+    history = [
+        {"role": "user", "content": q},
+        {"role": "assistant", "content": "Нужен Мобильный избиратель."},
+    ]
+
+    def no_model():
+        raise AssertionError("для повтора вопроса модель вызываться не должна")
+
+    monkeypatch.setattr(sa, "make_chat_client", no_model)
+    out = asyncio.run(_collect(sa.stream_answer(q, history=history)))
+    assert out[0]["cache_hit"] is True
+    assert [e["text"] for e in out if e["type"] == "sentence"] == ["Нужен Мобильный избиратель."]
+    sa.clear_cache()
+
+
 def test_web_search_call_detection():
     assert _is_web_search_call("response.output_item.added", {
         "item": {"type": "function_call", "name": "web_search"}

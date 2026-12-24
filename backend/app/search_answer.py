@@ -170,7 +170,12 @@ def _tool_choice_for(question: str) -> str:
         return "required" if settings.search_enabled else "auto"
     if mode == "auto":
         return "auto"
-    return "required" if _FRESHNESS_RE.search(question or "") else "auto"
+    return "required" if needs_fresh_data(question) else "auto"
+
+
+def needs_fresh_data(text: str) -> bool:
+    """Свежий/меняющийся вопрос: имеет смысл объявить поиск и включить филлер."""
+    return bool(_FRESHNESS_RE.search(text or ""))
 
 
 def _is_abbreviation_boundary(word: str) -> bool:
@@ -196,10 +201,22 @@ def _has_partial_link(buffer: str) -> bool:
     return False
 
 
-def split_sentences(buffer: str, final: bool = False) -> tuple[List[str], str]:
+def _first_comma_cut(text: str) -> int:
+    """Позиция после запятой, где уже набрано 8+ слов и осталось 2+ слова."""
+    for m in re.finditer(r",", text):
+        before = text[:m.start()].split()
+        after = text[m.end():].split()
+        if len(before) >= 8 and len(after) >= 2:
+            return m.end()
+    return 0
+
+
+def split_sentences(buffer: str, final: bool = False, first_segment: bool = False) -> tuple[List[str], str]:
     """Извлечь готовые предложения из буфера, вернуть (предложения, остаток).
 
     Не режет на сокращениях (т.д., т.п., г., инициалы) и не режет незакрытые ссылки.
+    При first_segment=True и длинном буфере без завершённого предложения режет
+    на ближайшей запятой после 8+ слов, чтобы TTS стартовал раньше.
     """
     out: List[str] = []
     start = 0
@@ -216,26 +233,59 @@ def split_sentences(buffer: str, final: bool = False) -> tuple[List[str], str]:
         out.append(chunk)
         start = end
     rest = buffer[start:]
+    if first_segment and not out and not final and len(rest.split()) >= 10:
+        cut = _first_comma_cut(rest)
+        if cut:
+            chunk = rest[:cut]
+            words = chunk.split()
+            if words and not _is_abbreviation_boundary(words[-1]) and not _has_partial_link(chunk):
+                out.append(chunk)
+                rest = rest[cut:]
     if final and rest.strip() and not _has_partial_link(rest):
         out.append(rest)
         rest = ""
     return out, rest
 
 
-def _cache_get(key: str) -> Optional[tuple[str, List[Dict[str, str]]]]:
+SHORT_ANSWER_CHARS = 200
+
+
+def answer_sentences(text: str, batch_short: bool = True) -> List[str]:
+    """Предложения для готового (нестримингового) ответа.
+
+    Короткий ответ (<200 символов) отдаётся одной фразой — меньше пауз TTS
+    и не рвём интонацию на несколько запросов.
+    """
+    clean = spoken_text(text)
+    if not clean:
+        return []
+    if batch_short and len(clean) < SHORT_ANSWER_CHARS:
+        return [clean]
+    sentences, _ = split_sentences(clean, final=True)
+    return [clean_s for clean_s in (spoken_text(s) for s in sentences) if clean_s]
+
+
+def _cache_get(key: str) -> Optional[tuple[str, List[Dict[str, str]], Optional[List[str]]]]:
     if settings.voice_cache_ttl <= 0:
         return None
     entry = _cache.get(key)
     if not entry:
         return None
-    answer, sources, ts, ttl = entry
+    answer, sources, ts, ttl = entry[:4]
+    segments = entry[4] if len(entry) > 4 else None
     if time.monotonic() - ts > ttl:
         _cache.pop(key, None)
         return None
-    return answer, sources
+    return answer, sources, segments
 
 
-def _cache_set(key: str, answer: str, sources: List[Dict[str, str]], question: str) -> None:
+def _cache_set(
+    key: str,
+    answer: str,
+    sources: List[Dict[str, str]],
+    question: str,
+    segments: Optional[List[str]] = None,
+) -> None:
     ttl = float(settings.voice_cache_ttl)
     if ttl <= 0 or not answer:
         return
@@ -248,7 +298,7 @@ def _cache_set(key: str, answer: str, sources: List[Dict[str, str]], question: s
     if len(_cache) >= _CACHE_MAX and norm not in _cache:
         oldest = min(_cache, key=lambda k: _cache[k][2])
         _cache.pop(oldest, None)
-    _cache[norm] = (answer, sources, time.monotonic(), ttl)
+    _cache[norm] = (answer, sources, time.monotonic(), ttl, segments)
 
 
 def clear_cache() -> None:
@@ -282,16 +332,22 @@ async def stream_answer(
         return
 
     key = cache_key(q, history)
+    # Тот же вопрос подряд: история меняет ключ, но ответ уже есть — отдаём его
+    # из кэша (вместе с записанными сегментами и готовым аудио).
+    prev_user = ""
+    for m in reversed(history or []):
+        if (m.get("role") or "").strip().lower() == "user":
+            prev_user = m.get("content") or ""
+            break
+    if prev_user and normalize_question(prev_user) == normalize_question(q):
+        key = cache_key(q, None)
     hit = _cache_get(key)
     if hit is not None:
-        answer, sources = hit
+        answer, sources, segments = hit
         logger.info("Voice cache hit: %r", q[:100])
         yield {"type": "meta", "searched": False, "cache_hit": True, "tool_choice": "auto"}
-        sentences, _ = split_sentences(spoken_text(answer), final=True)
-        for sent in sentences:
-            clean = spoken_text(sent)
-            if clean:
-                yield {"type": "sentence", "text": clean}
+        for clean in (segments or answer_sentences(answer)):
+            yield {"type": "sentence", "text": clean}
         yield {"type": "sources", "items": sources}
         yield {"type": "done", "text": answer, "searched": False, "cache_hit": True}
         return
@@ -321,11 +377,8 @@ async def stream_answer(
             yield {"type": "error", "message": "Не удалось получить ответ. Попробуйте ещё раз."}
             return
         yield {"type": "meta", "searched": False, "cache_hit": False, "tool_choice": "auto"}
-        sentences, _ = split_sentences(spoken_text(answer), final=True)
-        for sent in sentences:
-            clean = spoken_text(sent)
-            if clean:
-                yield {"type": "sentence", "text": clean}
+        for clean in answer_sentences(answer):
+            yield {"type": "sentence", "text": clean}
         yield {"type": "sources", "items": []}
         yield {"type": "done", "text": answer, "searched": False, "cache_hit": False}
         return
@@ -356,6 +409,8 @@ async def stream_answer(
     searched = False
     search_announced = False
     failed = False
+    first_segment_pending = True
+    emitted: List[str] = []
 
     try:
         async for event in stream:
@@ -380,10 +435,12 @@ async def stream_answer(
                         # URL/markdown убираем до разбиения на предложения, иначе
                         # точки в доменах (cikrf.ru) создают ложные границы.
                         buffer = spoken_text(buffer + delta)
-                        sentences, buffer = split_sentences(buffer)
+                        sentences, buffer = split_sentences(buffer, first_segment=first_segment_pending)
                         for sent in sentences:
                             clean = spoken_text(sent)
                             if clean:
+                                first_segment_pending = False
+                                emitted.append(clean)
                                 yield {"type": "sentence", "text": clean}
 
             if et in ("response.output_text.done", "response.output_item.done", "response.completed"):
@@ -417,16 +474,18 @@ async def stream_answer(
         yield {"type": "error", "message": "Не удалось получить ответ. Попробуйте ещё раз."}
         return
 
-    sentences, _ = split_sentences(buffer, final=True)
+    sentences, _ = split_sentences(buffer, final=True, first_segment=first_segment_pending)
     for sent in sentences:
         clean = spoken_text(sent)
         if clean:
+            first_segment_pending = False
+            emitted.append(clean)
             yield {"type": "sentence", "text": clean}
 
     full_text = spoken_text(raw_text)
     if not citations and searched:
         citations = _extract_whitelisted_urls(raw_text, parse_search_domains(settings.search_domains))
-    _cache_set(key, full_text, citations, q)
+    _cache_set(key, full_text, citations, q, segments=emitted or answer_sentences(full_text))
     logger.info("Voice answer: searched=%s tool_choice=%s sources=%d chars=%d", searched, tool_choice, len(citations), len(full_text))
     yield {"type": "sources", "items": citations}
     yield {"type": "done", "text": full_text, "searched": searched, "cache_hit": False}
@@ -455,13 +514,34 @@ async def search_and_answer(
 async def prewarm_cache() -> None:
     """Прогреть кэш топ-вопросами в фоне (не блокирует старт приложения)."""
     sem = asyncio.Semaphore(2)
+    answers: List[tuple[str, str, List[Dict[str, str]]]] = []
 
     async def one(q: str):
         async with sem:
             try:
-                await search_and_answer(q)
+                text, sources, _searched = await search_and_answer(q)
+                if text:
+                    answers.append((q, text, sources))
             except Exception as e:
                 logger.debug("Prewarm failed for %r: %s", q[:60], type(e).__name__)
 
     await asyncio.gather(*(one(q) for q in PREWARM_QUESTIONS), return_exceptions=True)
     logger.info("Voice cache prewarmed: %d entries", len(_cache))
+
+    # Сразу синтезируем аудио-версии прогретых ответов в общий audio-кэш TTS.
+    # Заодно фиксируем сегменты кэш-ответа, чтобы повтор отдавал те же фразы.
+    try:
+        from .tts_live import prewarm_phrases
+
+        phrases: List[str] = []
+        for q, text, sources in answers:
+            key = cache_key(q, None)
+            segments = answer_sentences(text)
+            _cache_set(key, text, sources, q, segments=segments)
+            entry = _cache_get(key)
+            if entry is not None and entry[2]:
+                phrases.extend(entry[2])
+        if phrases:
+            await prewarm_phrases(phrases)
+    except Exception as e:
+        logger.warning("Voice audio prewarm failed: %s", type(e).__name__)

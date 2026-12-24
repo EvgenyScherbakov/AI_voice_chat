@@ -29,7 +29,7 @@ ClientConnection = Any  # websockets connection type (version-dependent)
 from .ai_client import load_voice_instructions, realtime_headers, realtime_ws_url
 from .auth import decode_token, COOKIE_NAME
 from .config import settings
-from .search_answer import is_deflection, stream_answer
+from .search_answer import is_deflection, needs_fresh_data, stream_answer
 from .security import _host_from_url
 from .tts_live import LiveTTSConnection, ensure_filler
 
@@ -334,9 +334,10 @@ async def voice_ws(ws: WebSocket):
                 et = ev.get("type")
                 if et == "meta":
                     mark("t1")
-                    # При гарантированном поиске (required) филлер стартует сразу,
-                    # не дожидаясь первого события поиска от платформы.
-                    if not ev.get("cache_hit") and ev.get("tool_choice") == "required":
+                    # Филлер стартует сразу при гарантированном поиске, а в auto-режиме —
+                    # если вопрос «свежий» (маркеры актуальности), не дожидаясь tool_choice.
+                    fresh = needs_fresh_data(transcript)
+                    if not ev.get("cache_hit") and (ev.get("tool_choice") == "required" or fresh):
                         search_announced = True
                         await _send_json(ws, {"type": "searching"})
                         idx = turn_counter
@@ -436,7 +437,7 @@ async def voice_ws(ws: WebSocket):
         fire_task = asyncio.create_task(_delayed())
 
     async def upstream_to_client(up: ClientConnection):
-        nonlocal turn_generation, answer_started, pending_segments, current_turn_text, timings, dialog_history
+        nonlocal tts, turn_generation, answer_started, pending_segments, current_turn_text, timings, dialog_history
         try:
             async for raw in up:
                 if stop_event.is_set():
@@ -456,6 +457,14 @@ async def voice_ws(ws: WebSocket):
 
                 if mtype == "session.created":
                     await _send_json(ws, {"type": "ready"})
+                    # Прогреваем TTS-соединение, чтобы не платить handshake на первом ответе.
+                    if tts is None:
+                        tts = LiveTTSConnection()
+                    try:
+                        await tts.warmup()
+                    except Exception as e:
+                        logger.warning("TTS warmup failed: %s", type(e).__name__)
+                        tts = None
                 elif mtype == "input_audio_buffer.speech_started":
                     # Barge-in: гасим поиск/филлер/озвучку.
                     nonlocal dialog_history

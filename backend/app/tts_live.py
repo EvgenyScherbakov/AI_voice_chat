@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
-from typing import Any, Awaitable, Callable, Dict, Optional
+from collections import OrderedDict
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import websockets
 
@@ -28,6 +30,40 @@ FILLER_PHRASES = [
 # ГотовыеPCM16-филлеры (base64), синтезированные тем же голосом, что и ответы.
 filler_bank: Dict[int, str] = {}
 _filler_lock = asyncio.Lock()
+
+# Аудио-кэш TTS: ключ sha1(text + voice + rate) -> чанки PCM16.
+_audio_cache: "OrderedDict[str, List[bytes]]" = OrderedDict()
+_audio_cache_lock = asyncio.Lock()
+AUDIO_CACHE_MAX = 100
+
+
+def _audio_key(text: str) -> str:
+    payload = f"{text}|{settings.ai_voice}|{settings.voice_sample_rate}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+async def _audio_cache_get(key: str) -> Optional[List[bytes]]:
+    async with _audio_cache_lock:
+        chunks = _audio_cache.get(key)
+        if chunks is None:
+            return None
+        _audio_cache.move_to_end(key)
+        return chunks
+
+
+async def _audio_cache_set(key: str, chunks: List[bytes]) -> None:
+    if not chunks:
+        return
+    async with _audio_cache_lock:
+        _audio_cache[key] = chunks
+        _audio_cache.move_to_end(key)
+        while len(_audio_cache) > AUDIO_CACHE_MAX:
+            _audio_cache.popitem(last=False)
+
+
+def clear_audio_cache() -> None:
+    _audio_cache.clear()
+
 
 
 def _build_tts_session_update() -> Dict[str, Any]:
@@ -71,6 +107,7 @@ class LiveTTSConnection:
         self._reader_task: Optional[asyncio.Task] = None
         self._send_lock = asyncio.Lock()
         self._speak_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
         self._voice_ready = asyncio.Event()
         self._session_updates = 0
         self._pending: Optional[asyncio.Future] = None
@@ -79,26 +116,38 @@ class LiveTTSConnection:
         self._closed = False
 
     async def connect(self) -> None:
-        if self._ws is not None:
+        if self._ws is not None and self._voice_ready.is_set():
             return
-        url = realtime_ws_url(get_tts_model())
-        logger.info("Connecting TTS: %s", url.split("?")[0])
-        kwargs = dict(ping_interval=20, ping_timeout=20, max_size=10 * 1024 * 1024, open_timeout=15)
-        try:
-            self._ws = await websockets.connect(url, additional_headers=realtime_headers(), **kwargs)
-        except TypeError:
-            self._ws = await websockets.connect(url, extra_headers=realtime_headers(), **kwargs)
-        await self._send(_build_tts_session_update())
-        self._reader_task = asyncio.create_task(self._read_loop())
-        # Yandex Realtime при подключении присылает session.updated с голосом
-        # по умолчанию (denis), и только вторым — подтверждение нашего session.update.
-        # Ждём именно подтверждения нужного голоса, иначе первая фраза звучит
-        # мужским голосом, а последующие — выбранным.
-        try:
-            await asyncio.wait_for(self._voice_ready.wait(), timeout=8.0)
-        except asyncio.TimeoutError:
-            await self.close()
-            raise RuntimeError("TTS-сессия не подтвердила голос из session.update")
+        async with self._connect_lock:
+            if self._ws is not None and self._voice_ready.is_set():
+                return
+            if self._ws is None:
+                self._voice_ready.clear()
+                self._session_updates = 0
+                self._closed = False
+                url = realtime_ws_url(get_tts_model())
+                logger.info("Connecting TTS: %s", url.split("?")[0])
+                kwargs = dict(ping_interval=20, ping_timeout=20, max_size=10 * 1024 * 1024, open_timeout=15)
+                try:
+                    self._ws = await websockets.connect(url, additional_headers=realtime_headers(), **kwargs)
+                except TypeError:
+                    self._ws = await websockets.connect(url, extra_headers=realtime_headers(), **kwargs)
+                await self._send(_build_tts_session_update())
+                self._reader_task = asyncio.create_task(self._read_loop())
+            # Yandex Realtime при подключении присылает session.updated с голосом
+            # по умолчанию (denis), и только вторым — подтверждение нашего session.update.
+            # Ждём именно подтверждения нужного голоса, иначе первая фраза звучит
+            # мужским голосом, а последующие — выбранным.
+            try:
+                await asyncio.wait_for(self._voice_ready.wait(), timeout=8.0)
+            except asyncio.TimeoutError:
+                await self.close()
+                raise RuntimeError("TTS-сессия не подтвердила голос из session.update")
+
+    async def warmup(self) -> None:
+        """Открыть WS и применить session.update заранее, до первого ответа."""
+        await self.connect()
+
 
     async def _send(self, payload: Dict[str, Any]) -> None:
         async with self._send_lock:
@@ -191,15 +240,39 @@ class LiveTTSConnection:
                 fut.set_result(False)
 
     async def speak(self, text: str, on_delta: Optional[Callable[[str], Awaitable[None]]] = None) -> bool:
-        """Озвучить одно предложение, дождавшись response.done."""
+        """Озвучить одно предложение; при попадании в аудио-кэш TTS не вызывается."""
         if not (text or "").strip():
             return True
+        text = text.strip()
+        cb = on_delta or self._on_delta
+        key = _audio_key(text)
+
+        cached = await _audio_cache_get(key)
+        if cached is not None:
+            logger.debug("TTS cache hit: %r", text[:80])
+            if cb is not None:
+                for chunk in cached:
+                    await cb(base64.b64encode(chunk).decode("ascii"))
+            return True
+        logger.debug("TTS cache miss: %r", text[:80])
+
         await self.connect()
         async with self._speak_lock:
             loop = asyncio.get_running_loop()
             fut = loop.create_future()
             self._pending = fut
-            self._on_delta = on_delta or self._on_delta
+            collected: List[bytes] = []
+            prev_cb = self._on_delta
+
+            async def wrapped(delta: str) -> None:
+                try:
+                    collected.append(base64.b64decode(delta))
+                except Exception:
+                    logger.debug("TTS delta decode failed", exc_info=True)
+                if cb is not None:
+                    await cb(delta)
+
+            self._on_delta = wrapped
             try:
                 await self._send({
                     "type": "conversation.item.create",
@@ -210,12 +283,16 @@ class LiveTTSConnection:
                     },
                 })
                 await self._send({"type": "response.create"})
-                return await asyncio.wait_for(fut, timeout=30.0)
+                ok = await asyncio.wait_for(fut, timeout=30.0)
+                if ok and collected:
+                    await _audio_cache_set(key, collected)
+                return ok
             except asyncio.TimeoutError:
                 logger.warning("TTS response timeout")
                 await self.cancel()
                 return False
             finally:
+                self._on_delta = prev_cb
                 if self._pending is fut:
                     self._pending = None
 
@@ -260,6 +337,10 @@ async def _synthesize_phrase(phrase: str) -> str:
     """
     raw = bytearray()
 
+    cached = await _audio_cache_get(_audio_key(phrase.strip()))
+    if cached is not None:
+        return base64.b64encode(b"".join(cached)).decode("ascii")
+
     async def collect(delta: str):
         raw.extend(base64.b64decode(delta))
 
@@ -269,6 +350,37 @@ async def _synthesize_phrase(phrase: str) -> str:
     finally:
         await conn.close()
     return base64.b64encode(bytes(raw)).decode("ascii")
+
+
+async def prewarm_phrases(phrases: List[str]) -> int:
+    """Синтезировать и закэшировать набор предложений через одно соединение.
+
+    Возвращает количество фраз, для которых аудио есть в кэше.
+    """
+    prepared: List[str] = []
+    for phrase in phrases:
+        phrase = (phrase or "").strip()
+        if phrase and phrase not in prepared:
+            prepared.append(phrase)
+    if not prepared or not settings.ai_api_key or not settings.ai_folder_id:
+        return 0
+    conn = LiveTTSConnection()
+    warmed = 0
+    try:
+        for phrase in prepared:
+            if await _audio_cache_get(_audio_key(phrase)) is not None:
+                warmed += 1
+                continue
+            try:
+                if await conn.speak(phrase):
+                    warmed += 1
+            except Exception as e:
+                logger.warning("TTS prewarm failed: %s", type(e).__name__)
+                break
+    finally:
+        await conn.close()
+    logger.info("TTS audio prewarmed: %d/%d phrases", warmed, len(prepared))
+    return warmed
 
 
 async def prewarm_fillers() -> None:
