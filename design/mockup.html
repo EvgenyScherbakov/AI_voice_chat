@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI-ассистент ЦИК России — демо-стенд</title>
+<style>
+/* ===== ДИЗАЙН-ТОКЕНЫ (обязательны к переиспользованию в проде) ===== */
+:root{
+  --navy-900:#0E2A52; --navy-800:#133468; --navy-700:#1B4380;
+  --blue-600:#0D4CD3; --blue-700:#0B3DA8; --blue-50:#EEF3FE;
+  --red-500:#D6404E; --green-500:#1E9E6A;
+  --amber-bg:#FFF3DC; --amber-text:#8A5B00;
+  --bg:#F3F5F9; --surface:#FFFFFF; --text:#182338; --muted:#5C6B84; --border:#E2E8F1;
+  --r-lg:16px; --r-md:12px; --r-sm:8px;
+  --shadow:0 1px 2px rgba(16,24,40,.05),0 8px 24px rgba(16,24,40,.07);
+  --font:"Golos Text","Inter",-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:15px;line-height:1.55}
+button{font-family:inherit;cursor:pointer;border:none;background:none}
+input,textarea{font-family:inherit;font-size:15px;color:var(--text)}
+svg{display:block}
+.hidden{display:none!important}
+
+/* ===== Логотип: ящик для голосования ===== */
+.logo{width:40px;height:40px;color:var(--blue-600)}
+.logo.on-navy{color:#fff}
+
+/* ===== Экран входа ===== */
+#login{display:grid;grid-template-columns:minmax(380px,44%) 1fr;min-height:100vh}
+.brand{background:linear-gradient(160deg,var(--navy-900),var(--navy-700));color:#fff;
+  padding:56px 48px;display:flex;flex-direction:column;position:relative;overflow:hidden}
+.brand::after{content:"";position:absolute;inset:0;
+  background:repeating-linear-gradient(-45deg,rgba(255,255,255,.03) 0 2px,transparent 2px 14px)}
+.brand>*{position:relative;z-index:1}
+.brand-row{display:flex;align-items:center;gap:14px;font-weight:600;font-size:17px}
+.brand h1{font-size:30px;line-height:1.25;font-weight:700;margin:64px 0 16px;max-width:420px}
+.brand p{color:#C9D6EE;max-width:420px}
+.features{margin-top:40px;display:grid;gap:18px}
+.feature{display:flex;gap:14px;align-items:flex-start;color:#E7EEF9;font-size:14px}
+.feature .ic{flex:none;width:36px;height:36px;border-radius:10px;background:rgba(255,255,255,.1);
+  display:grid;place-items:center;color:#9DB9E8}
+.brand footer{margin-top:auto;font-size:12.5px;color:#8FA6CC}
+.login-side{display:grid;place-items:center;padding:32px}
+.login-card{width:100%;max-width:400px}
+.login-card h2{font-size:24px;font-weight:700}
+.login-card .sub{color:var(--muted);margin:6px 0 28px}
+.field{margin-bottom:16px}
+.field label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
+.input-wrap{position:relative}
+.field input{width:100%;padding:12px 14px;border:1px solid var(--border);border-radius:var(--r-sm);
+  background:var(--surface);outline:none;transition:border-color .15s, box-shadow .15s}
+.field input:focus{border-color:var(--blue-600);box-shadow:0 0 0 3px var(--blue-50)}
+.eye{position:absolute;right:10px;top:50%;transform:translateY(-50%);color:var(--muted);padding:4px}
+.btn-primary{width:100%;padding:13px;border-radius:var(--r-sm);background:var(--blue-600);color:#fff;
+  font-weight:600;font-size:15px;transition:background .15s}
+.btn-primary:hover{background:var(--blue-700)}
+.hint{margin-top:18px;background:var(--blue-50);border:1px solid #D8E4FB;border-radius:var(--r-sm);
+  padding:12px 14px;font-size:13px;color:var(--navy-800)}
+.login-error{margin-top:12px;color:var(--red-500);font-size:13px}
+.legal{margin-top:26px;font-size:12px;color:var(--muted);text-align:center}
+
+/* ===== Каркас приложения ===== */
+#app{display:grid;grid-template-columns:280px 1fr;height:100vh}
+.sidebar{background:var(--navy-900);color:#DCE6F5;display:flex;flex-direction:column;padding:18px 14px}
+.side-brand{display:flex;gap:12px;align-items:center;padding:4px 8px 18px}
+.side-brand b{font-size:14.5px;color:#fff;display:block;line-height:1.3}
+.side-brand span{font-size:12px;color:#8FA6CC}
+.new-chat{display:flex;align-items:center;gap:10px;width:100%;padding:11px 14px;border-radius:var(--r-md);
+  border:1px solid rgba(255,255,255,.22);color:#fff;font-weight:600;font-size:14px;transition:background .15s}
+.new-chat:hover{background:rgba(255,255,255,.08)}
+.side-label{font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:#7E96BE;margin:22px 10px 8px}
+.chat-item{display:block;width:100%;text-align:left;padding:10px 12px;border-radius:10px;color:#C7D4EA;
+  font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-item:hover{background:rgba(255,255,255,.06)}
+.chat-item.active{background:rgba(255,255,255,.13);color:#fff}
+.side-bottom{margin-top:auto;border-top:1px solid rgba(255,255,255,.12);padding-top:14px;
+  display:flex;align-items:center;gap:10px}
+.avatar{width:36px;height:36px;border-radius:50%;background:var(--blue-600);color:#fff;
+  display:grid;place-items:center;font-size:13px;font-weight:700;flex:none}
+.side-bottom .who{flex:1;min-width:0}
+.side-bottom .who b{display:block;font-size:13.5px;color:#fff}
+.side-bottom .who span{font-size:12px;color:#8FA6CC}
+.icon-btn{color:#9DB2D4;padding:8px;border-radius:8px}
+.icon-btn:hover{background:rgba(255,255,255,.08);color:#fff}
+
+.main{display:flex;flex-direction:column;min-width:0}
+.topbar{background:var(--surface);border-bottom:1px solid var(--border);padding:14px 24px;
+  display:flex;align-items:center;gap:14px}
+.burger{display:none;color:var(--muted);padding:6px}
+.topbar h2{font-size:16.5px;font-weight:700}
+.badge{background:var(--amber-bg);color:var(--amber-text);font-size:12px;font-weight:600;
+  padding:3px 10px;border-radius:999px}
+.status{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);
+  border:1px solid var(--border);padding:6px 12px;border-radius:999px;background:var(--surface)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--green-500)}
+
+.scroll{flex:1;overflow-y:auto;padding:28px 24px}
+.thread{max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:22px}
+
+/* Пустое состояние */
+.empty{text-align:center;padding:7vh 16px 0}
+.empty .mark{width:76px;height:76px;border-radius:22px;background:var(--blue-50);
+  display:grid;place-items:center;margin:0 auto 20px;color:var(--blue-600)}
+.empty h3{font-size:22px;font-weight:700}
+.empty p{color:var(--muted);max-width:460px;margin:8px auto 26px}
+.chips{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:620px;margin:0 auto}
+.chip{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);
+  padding:13px 16px;font-size:13.5px;text-align:left;color:var(--text);transition:.15s}
+.chip:hover{border-color:var(--blue-600);background:var(--blue-50)}
+
+/* Сообщения */
+.msg{display:flex;gap:12px}
+.msg.user{justify-content:flex-end}
+.bot-ava{flex:none;width:32px;height:32px;border-radius:10px;background:var(--navy-900);
+  display:grid;place-items:center;color:#fff;margin-top:2px}
+.bubble{max-width:85%;padding:13px 16px;border-radius:var(--r-lg)}
+.msg.bot .bubble{background:var(--surface);border:1px solid var(--border);border-top-left-radius:4px;box-shadow:var(--shadow)}
+.msg.user .bubble{background:var(--blue-600);color:#fff;border-bottom-right-radius:4px}
+.meta{font-size:12px;color:var(--muted);margin-bottom:5px}
+.bubble p+p{margin-top:8px}
+.bubble ol{margin:6px 0 2px 18px}
+.src{display:inline-flex;align-items:center;gap:6px;margin-top:10px;font-size:12px;color:var(--blue-700);
+  background:var(--blue-50);border-radius:999px;padding:4px 10px}
+.copy{margin-top:8px;font-size:12px;color:var(--muted);display:inline-flex;gap:6px;align-items:center;padding:4px 6px;border-radius:6px}
+.copy:hover{background:var(--bg);color:var(--text)}
+.typing{display:inline-flex;gap:5px;padding:6px 2px}
+.typing i{width:7px;height:7px;border-radius:50%;background:#B9C6DC;animation:blink 1.2s infinite}
+.typing i:nth-child(2){animation-delay:.2s}.typing i:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
+
+/* Композер */
+.composer-zone{background:var(--surface);border-top:1px solid var(--border);padding:14px 24px 10px}
+.composer{max-width:780px;margin:0 auto;display:flex;align-items:flex-end;gap:8px;
+  border:1px solid var(--border);border-radius:var(--r-lg);padding:8px;background:var(--surface);
+  transition:border-color .15s, box-shadow .15s}
+.composer:focus-within{border-color:var(--blue-600);box-shadow:0 0 0 3px var(--blue-50)}
+.composer textarea{flex:1;border:none;outline:none;resize:none;max-height:140px;padding:8px 4px;background:none}
+.mic{width:40px;height:40px;border-radius:50%;border:1px solid var(--border);color:var(--navy-800);
+  display:grid;place-items:center;flex:none;transition:.15s}
+.mic:hover{border-color:var(--blue-600);color:var(--blue-600);background:var(--blue-50)}
+.send{width:40px;height:40px;border-radius:50%;background:var(--blue-600);color:#fff;
+  display:grid;place-items:center;flex:none}
+.send:hover{background:var(--blue-700)}
+.disclaimer{max-width:780px;margin:8px auto 0;text-align:center;font-size:11.5px;color:var(--muted)}
+
+/* ===== Голосовой оверлей ===== */
+#voice{position:fixed;inset:0;background:rgba(9,19,38,.94);backdrop-filter:blur(6px);
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:22px;color:#fff;z-index:50;padding:24px}
+.v-badge{font-size:12.5px;color:#9DB9E8;border:1px solid rgba(255,255,255,.2);padding:5px 14px;border-radius:999px}
+.orb-wrap{position:relative;width:170px;height:170px;display:grid;place-items:center}
+.orb{width:120px;height:120px;border-radius:50%;
+  background:radial-gradient(circle at 32% 28%,#6FA0FF,var(--blue-600) 58%,var(--navy-800));
+  box-shadow:0 0 60px rgba(64,120,255,.55);transition:transform .3s}
+.ring{position:absolute;inset:0;border-radius:50%;border:2px solid rgba(120,160,255,.35);opacity:0}
+#voice.listening .ring{animation:pulse 2s infinite}
+#voice.listening .ring:nth-child(2){animation-delay:.7s}
+#voice.speaking .orb{animation:speak .9s infinite ease-in-out}
+#voice.thinking .orb{animation:spinGlow 1.4s infinite linear}
+@keyframes pulse{0%{transform:scale(.72);opacity:.8}100%{transform:scale(1.12);opacity:0}}
+@keyframes speak{0%,100%{transform:scale(1)}50%{transform:scale(1.09)}}
+@keyframes spinGlow{0%{box-shadow:0 0 40px rgba(64,120,255,.35)}50%{box-shadow:0 0 90px rgba(64,120,255,.8)}100%{box-shadow:0 0 40px rgba(64,120,255,.35)}}
+.v-status{font-size:20px;font-weight:600}
+.v-transcript{max-width:640px;width:100%;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.12);
+  border-radius:var(--r-lg);padding:18px 22px;min-height:110px;font-size:14.5px}
+.v-transcript .who{font-size:12px;color:#9DB9E8;margin-bottom:4px}
+.v-transcript .u{color:#CFE0FF;margin-bottom:12px}
+.v-controls{display:flex;gap:18px;align-items:center}
+.v-btn{width:56px;height:56px;border-radius:50%;background:rgba(255,255,255,.12);color:#fff;display:grid;place-items:center}
+.v-btn:hover{background:rgba(255,255,255,.22)}
+.v-btn.end{background:var(--red-500)}
+.v-btn.end:hover{background:#B92F3C}
+.v-btn.muted{background:#fff;color:var(--navy-900)}
+.v-hint{font-size:12px;color:#8FA6CC;text-align:center;max-width:420px}
+
+/* Тост */
+#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:var(--navy-900);color:#fff;
+  padding:10px 18px;border-radius:10px;font-size:13px;opacity:0;transition:opacity .25s;pointer-events:none;z-index:99}
+#toast.show{opacity:1}
+
+/* Адаптив */
+@media (max-width:900px){
+  #login{grid-template-columns:1fr}.brand{display:none}
+  #app{grid-template-columns:1fr}
+  .sidebar{position:fixed;inset:0 auto 0 0;width:280px;z-index:40;transform:translateX(-100%);transition:transform .2s}
+  .sidebar.open{transform:none;box-shadow:0 0 0 100vmax rgba(9,19,38,.5)}
+  .burger{display:block}
+  .chips{grid-template-columns:1fr}
+  .status span{display:none}
+}
+</style>
+</head>
+<body>
+
+<!-- ===== ЭКРАН 1: ВХОД ===== -->
+<section id="login">
+  <div class="brand">
+    <div class="brand-row">
+      <svg class="logo on-navy" viewBox="0 0 32 32" fill="none"><rect x="5" y="14" width="22" height="13" rx="2.5" fill="currentColor"/><rect x="12" y="18" width="8" height="2" rx="1" fill="#0E2A52"/><g transform="rotate(-8 16 9)"><rect x="11" y="3" width="10" height="12" rx="1.5" fill="#fff"/><path d="M13.5 8.5l2 2 3.5-4" stroke="#0E2A52" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g></svg>
+      ЦИК России · AI-ассистент
+    </div>
+    <h1>Интеллектуальный помощник по избирательному процессу</h1>
+    <p>Демонстрационный стенд на базе отечественных языковых моделей.</p>
+    <div class="features">
+      <div class="feature"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 1 1-3.1-6.3"/><path d="M9 12l2 2 4-5"/></svg></div>Ответы о порядке голосования, поиске участка, «Мобильном избирателе» и ДЭГ</div>
+      <div class="feature"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></div>Голосовой режим: живой диалог с ассистентом в реальном времени</div>
+      <div class="feature"><div class="ic"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6l7-3z"/></svg></div>Деловой стиль, ссылки на официальные источники, контроль точности</div>
+    </div>
+    <footer>Демонстрационный стенд. Не является официальным сервисом ЦИК России.</footer>
+  </div>
+  <div class="login-side">
+    <form class="login-card" onsubmit="doLogin(event)">
+      <h2>Вход в демо-стенд</h2>
+      <p class="sub">Доступ предоставляется по учётной записи</p>
+      <div class="field"><label for="u">Логин</label><input id="u" autocomplete="username" value="demo" required></div>
+      <div class="field"><label for="p">Пароль</label>
+        <div class="input-wrap"><input id="p" type="password" autocomplete="current-password" value="demo123" required style="padding-right:42px">
+          <button type="button" class="eye" onclick="togglePass()" aria-label="Показать пароль"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></svg></button>
+        </div></div>
+      <button class="btn-primary" type="submit">Войти</button>
+      <div class="login-error hidden" id="loginErr">Неверный логин или пароль</div>
+      <div class="hint">Демо-доступ: логин <b>demo</b> · пароль <b>demo123</b></div>
+      <p class="legal">Продолжая, вы соглашаетесь с тем, что ответы формируются ИИ и могут содержать неточности.</p>
+    </form>
+  </div>
+</section>
+
+<!-- ===== ЭКРАН 2: ЧАТ ===== -->
+<section id="app" class="hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="side-brand">
+      <svg class="logo on-navy" style="width:34px;height:34px" viewBox="0 0 32 32" fill="none"><rect x="5" y="14" width="22" height="13" rx="2.5" fill="currentColor"/><rect x="12" y="18" width="8" height="2" rx="1" fill="#0E2A52"/><g transform="rotate(-8 16 9)"><rect x="11" y="3" width="10" height="12" rx="1.5" fill="#fff"/><path d="M13.5 8.5l2 2 3.5-4" stroke="#0E2A52" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g></svg>
+      <div><b>AI-ассистент</b><span>ЦИК России · демо</span></div>
+    </div>
+    <button class="new-chat" onclick="newChat()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 5v14M5 12h14"/></svg>Новый диалог</button>
+    <div class="side-label">История</div>
+    <button class="chat-item active">Как найти свой участок?</button>
+    <button class="chat-item">Что такое «Мобильный избиратель»</button>
+    <button class="chat-item">Порядок наблюдения на выборах</button>
+    <div class="side-bottom">
+      <div class="avatar">ДП</div>
+      <div class="who"><b>Демо-пользователь</b><span>Доступ: демо</span></div>
+      <button class="icon-btn" onclick="logout()" aria-label="Выйти"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3M16 17l5-5-5-5M21 12H9"/></svg></button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="burger" onclick="document.getElementById('sidebar').classList.toggle('open')" aria-label="Меню"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <h2>AI-ассистент ЦИК России</h2>
+      <span class="badge">Демо-стенд</span>
+      <div class="status"><span class="dot"></span><span>Языковая модель · онлайн</span></div>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <div class="thread" id="thread">
+        <div class="empty" id="empty">
+          <div class="mark"><svg width="40" height="40" viewBox="0 0 32 32" fill="none"><rect x="5" y="14" width="22" height="13" rx="2.5" fill="currentColor"/><rect x="12" y="18" width="8" height="2" rx="1" fill="#EEF3FE"/><g transform="rotate(-8 16 9)"><rect x="11" y="3" width="10" height="12" rx="1.5" fill="#fff" stroke="currentColor" stroke-width="1.4"/><path d="M13.5 8.5l2 2 3.5-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></g></svg></div>
+          <h3>Здравствуйте! Чем могу помочь?</h3>
+          <p>Я отвечаю на вопросы об избирательном процессе России. Выберите тему или задайте свой вопрос — текстом или голосом.</p>
+          <div class="chips">
+            <button class="chip" onclick="ask(this.textContent)">Как найти свой избирательный участок?</button>
+            <button class="chip" onclick="ask(this.textContent)">Что такое «Мобильный избиратель»?</button>
+            <button class="chip" onclick="ask(this.textContent)">Как работает дистанционное электронное голосование?</button>
+            <button class="chip" onclick="ask(this.textContent)">Какие документы нужны для голосования?</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer-zone">
+      <div class="composer">
+        <button class="mic" onclick="openVoice()" aria-label="Голосовой режим"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+        <textarea id="input" rows="1" placeholder="Задайте вопрос об избирательном процессе…" onkeydown="onKey(event)" oninput="grow(this)"></textarea>
+        <button class="send" onclick="sendFromInput()" aria-label="Отправить"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h13M13 6l6 6-6 6"/></svg></button>
+      </div>
+      <p class="disclaimer">Ответы формируются ИИ и могут содержать неточности. Официальная информация — cikrf.ru · Enter — отправить, Shift+Enter — новая строка</p>
+    </div>
+  </div>
+</section>
+
+<!-- ===== ЭКРАН 3: ГОЛОСОВОЙ РЕЖИМ ===== -->
+<div id="voice" class="hidden listening">
+  <span class="v-badge">Голосовой режим · демо</span>
+  <div class="orb-wrap"><div class="ring"></div><div class="ring"></div><div class="orb"></div></div>
+  <div class="v-status" id="vStatus">Слушаю вас…</div>
+  <div class="v-transcript">
+    <div class="who">Вы</div><div class="u" id="vUser">—</div>
+    <div class="who">Ассистент</div><div id="vBot">—</div>
+  </div>
+  <div class="v-controls">
+    <button class="v-btn" id="muteBtn" onclick="toggleMute()" aria-label="Микрофон"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+    <button class="v-btn end" onclick="closeVoice()" aria-label="Завершить"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 14c6-5 12-5 18 0l-2.5 3-4-2v-3.2c-1.7-.5-3.3-.5-5 0V15l-4 2L3 14z"/></svg></button>
+  </div>
+  <p class="v-hint">Можно перебить ассистента — просто начните говорить. Для лучшего качества используйте наушники.</p>
+</div>
+
+<div id="toast">Скопировано</div>
+
+<script>
+/* Демо-логика мокапа. В проде заменяется реальными API (см. AGENT_INSTRUCTIONS.md). */
+const REPLIES = {
+  "Как найти свой избирательный участок?": "Адрес своего избирательного участка можно найти в цифровых сервисах ЦИК России на сайте cikrf.ru или через портал «Госуслуги» — по адресу регистрации. Там же указаны контакты вашей участковой комиссии и схема помещения. Если вы планируете голосовать не по месту регистрации, воспользуйтесь механизмом «Мобильный избиратель».",
+  "Что такое «Мобильный избиратель»?": "«Мобильный избиратель» — механизм, позволяющий проголосовать на выборах по месту фактического нахождения, а не по месту регистрации. Для этого нужно заранее подать заявление о включении в список избирателей по месту нахождения — через «Госуслуги», МФЦ или избирательную комиссию. Сроки подачи заявления уточняйте на официальном сайте ЦИК России.",
+  "Как работает дистанционное электронное голосование?": "Дистанционное электронное голосование (ДЭГ) применяется в отдельных регионах на основании решений ЦИК. Избиратель подаёт заявление через «Госуслуги», проходит проверку и в дни голосования получает электронный бюллетень в защищённой системе. Голосование тайное, результат учитывается автоматически. Перечень регионов и порядок уточняйте на cikrf.ru.",
+  "Какие документы нужны для голосования?": "Для получения бюллетеня на участке нужен паспорт гражданина РФ (или документ, его заменяющий). Если вы голосуете по механизму «Мобильный избиратель», заранее подайте заявление о голосовании по месту нахождения. Иные документы, удостоверяющие личность, допускаются в случаях, установленных законом."
+};
+const DEFAULT_REPLY = "Спасибо за вопрос. В демонстрационной версии я отвечаю на основе компактной базы знаний об избирательном процессе. Уточните формулировку или выберите одну из подсказок — а точную и актуальную информацию всегда можно проверить на официальном сайте ЦИК России.";
+let busy=false;
+
+function doLogin(e){e.preventDefault();
+  const ok = u.value.trim()==="demo" && p.value==="demo123";
+  loginErr.classList.toggle("hidden", ok);
+  if(ok){login.classList.add("hidden");app.classList.remove("hidden");}
+}
+function togglePass(){p.type = p.type==="password" ? "text" : "password";}
+function logout(){app.classList.add("hidden");login.classList.remove("hidden");newChat();}
+function newChat(){thread.querySelectorAll(".msg").forEach(n=>n.remove());empty.classList.remove("hidden");}
+function grow(t){t.style.height="auto";t.style.height=Math.min(t.scrollHeight,140)+"px";}
+function onKey(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendFromInput();}}
+function sendFromInput(){const q=input.value.trim();if(!q)return;input.value="";grow(input);ask(q);}
+function now(){return new Date().toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"});}
+function scrollDown(){scroll.scrollTop=scroll.scrollHeight;}
+
+function ask(q){
+  if(busy)return;busy=true;empty.classList.add("hidden");
+  thread.insertAdjacentHTML("beforeend",`<div class="msg user"><div class="bubble">${esc(q)}</div></div>`);
+  const id="b"+Date.now();
+  thread.insertAdjacentHTML("beforeend",`<div class="msg bot"><div class="bot-ava"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg></div><div class="bubble"><div class="meta">AI-ассистент · ${now()}</div><div id="${id}"><span class="typing"><i></i><i></i><i></i></span></div></div></div>`);
+  scrollDown();
+  const text=REPLIES[q]||DEFAULT_REPLY;
+  setTimeout(()=>{
+    const box=document.getElementById(id);box.textContent="";
+    const words=text.split(" ");let i=0;
+    const t=setInterval(()=>{
+      box.textContent+= (i?" ":"")+words[i++];scrollDown();
+      if(i>=words.length){clearInterval(t);
+        box.insertAdjacentHTML("beforeend",`<br><span class="src"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.5-1.5"/></svg>Подробнее: cikrf.ru</span><br><button class="copy" onclick="toast()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>Копировать</button>`);
+        busy=false;scrollDown();}
+    },34);
+  },700);
+}
+function esc(s){const d=document.createElement("div");d.textContent=s;return d.innerHTML;}
+function toast(){const t=document.getElementById("toast");t.classList.add("show");setTimeout(()=>t.classList.remove("show"),1400);}
+
+/* Голосовой оверлей: имитация цикла «слушаю → думаю → отвечаю» */
+let vTimers=[],muted=false;
+const VQ="Как найти свой избирательный участок?";
+const VA="Свой участок можно найти в цифровых сервисах ЦИК России или на Госуслугах по адресу регистрации. Там же будут контакты вашей комиссии.";
+function openVoice(){voice.classList.remove("hidden");setV("listening","Слушаю вас…");vUser.textContent="—";vBot.textContent="—";cycle();}
+function setV(state,label){voice.className=state;vStatus.textContent=label;}
+function typeInto(el,text,speed,done){el.textContent="";const w=text.split(" ");let i=0;
+  const t=setInterval(()=>{el.textContent+=(i?" ":"")+w[i++];if(i>=w.length){clearInterval(t);done&&done();}},speed);vTimers.push(t);}
+function cycle(){
+  vTimers.push(setTimeout(()=>{setV("listening","Слышу вас…");typeInto(vUser,VQ,60,()=>{
+    vTimers.push(setTimeout(()=>{setV("thinking","Формулирую ответ…");
+      vTimers.push(setTimeout(()=>{setV("speaking","Отвечаю…");typeInto(vBot,VA,70,()=>{
+        vTimers.push(setTimeout(()=>{if(!voice.classList.contains("hidden")){setV("listening","Слушаю вас…");cycle();}},2200));
+      });},1300));
+    },500));
+  })},1800));
+}
+function toggleMute(){muted=!muted;muteBtn.classList.toggle("muted",muted);
+  vStatus.textContent=muted?"Микрофон выключен":"Слушаю вас…";}
+function closeVoice(){vTimers.forEach(t=>{clearTimeout(t);clearInterval(t);});vTimers=[];muted=false;
+  muteBtn.classList.remove("muted");voice.classList.add("hidden");}
+</script>
+</body>
+</html>

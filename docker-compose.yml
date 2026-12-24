@@ -1,0 +1,45 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    environment:
+      - USERS_FILE=/app/data/users.json
+    expose:
+      - "8000"
+    volumes:
+      - ./data:/app/data
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+
+  # Local testing without TLS (http://localhost:8080)
+  # Run: docker compose --profile local up -d --build app_local
+  app_local:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    environment:
+      - USERS_FILE=/app/data/users.json
+      - COOKIE_SECURE=false
+    ports:
+      - "8080:8000"
+    volumes:
+      - ./data:/app/data
+    profiles: ["local"]
+
+volumes:
+  caddy_data:
+  caddy_config:
